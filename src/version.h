@@ -5,6 +5,6 @@
 #ifndef WHATEVERPAD_VERSION_H
 #define WHATEVERPAD_VERSION_H
 
-#define WHATEVERPAD_VERSION "0.9.7-beta"
+#define WHATEVERPAD_VERSION "0.9.8-beta"
 
 #endif

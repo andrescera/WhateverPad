@@ -15,6 +15,18 @@ the start-up notification, on the web page, and in the binary
 - README en inglés y en español (`README.md` y `README.es.md`), cada uno con un enlace al otro.
 - Se eliminan la guía de trabajo con una IA y las README de los demás idiomas.
 
+## 0.9.8-beta (7 November 2026 / 7 noviembre 2026)
+
+- Requests zero event reads while a connected controller is only sending input; one shared ACL IN read remains for that input.
+- Reads the chip for events only in bounded windows when WhateverPad itself sends something or is connecting, searching, handling security or allowing a saved controller to reconnect.
+- Removes the optional startup diagnostic queries; required setup and USB failure diagnostics remain.
+- A controller switched off may take longer to disappear because its disconnect event can arrive outside those windows.
+
+- Solicita cero lecturas de eventos mientras un mando conectado solo envía entradas; conserva una lectura ACL IN compartida para recibirlas.
+- Lee los eventos del chip solo en ventanas limitadas cuando WhateverPad envía algo o está conectando, buscando, gestionando la seguridad o dando margen para reconectar un mando guardado.
+- Elimina las consultas opcionales de diagnóstico al arrancar; mantiene la configuración necesaria y el diagnóstico de fallos USB.
+- Un mando apagado puede tardar más en desaparecer porque su evento de desconexión puede llegar fuera de esas ventanas.
+
 ## 0.9.7-beta (7 November 2026 / 7 noviembre 2026)
 
 - Keeps at most one event read and one shared ACL IN read. ACL reception starts before an own connection attempt and stops after the last own link is freed.
