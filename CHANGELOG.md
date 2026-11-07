@@ -15,6 +15,18 @@ the start-up notification, on the web page, and in the binary
 - README en inglés y en español (`README.md` y `README.es.md`), cada uno con un enlace al otro.
 - Se eliminan la guía de trabajo con una IA y las README de los demás idiomas.
 
+## 0.9.7-beta (7 November 2026 / 7 noviembre 2026)
+
+- Keeps at most one event read and one shared ACL IN read. ACL reception starts before an own connection attempt and stops after the last own link is freed.
+- Removes the automatic background Read Buffer Size probe and the temporary increase in read counts.
+- Keeps event reception for own work, connected controllers and saved-controller reconnect grace; foreign requests do not pause it while a controller is connected.
+- The `idle_reads` diagnostic setting is capped at 1: accepts 1 and rejects 0 or values above 1.
+
+- Mantiene como máximo una lectura de eventos y una lectura ACL IN compartida. La recepción ACL empieza antes de un intento de conexión propio y termina al liberar el último enlace propio.
+- Elimina la consulta automática de Read Buffer Size en segundo plano y el aumento temporal del número de lecturas.
+- Mantiene la recepción de eventos durante el trabajo propio, con mandos conectados y durante el margen de reconexión de los mandos guardados; las solicitudes ajenas no la pausan mientras haya un mando conectado.
+- El ajuste de diagnóstico `idle_reads` queda limitado a 1: acepta 1 y rechaza 0 o valores superiores a 1.
+
 ## 0.9.6-beta (6 November 2026 / 6 noviembre 2026)
 
 - Bluetooth stays closed until Pair is pressed and closes by itself after 30 s with no controller connected and no Pair search running.
