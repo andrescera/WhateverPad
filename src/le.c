@@ -17,6 +17,7 @@
  */
 #include "host_int.h"
 #include "log.h"
+#include "radio.h"
 #include "smp_crypto.h"
 #include "util.h"
 
@@ -187,7 +188,11 @@ void le_setup(host_t *h)
     hci_sync(h, OP_LE_SET_SCAN_PARAMS, scan, 7);
     /* Answered by an LE event; without it, pairing falls back to legacy. */
     h->le_pk_pending = 1;
-    if (!send_cmd(h, OP_LE_READ_LOCAL_P256, NULL, 0)) h->le_pk_pending = 0;
+    h->local_key_until = radio_event_deadline(RADIO_WINDOW_LOCAL_KEY, now_ms(), 0);
+    if (!send_cmd(h, OP_LE_READ_LOCAL_P256, NULL, 0)) {
+        h->le_pk_pending = 0;
+        h->local_key_until = 0;
+    }
 }
 
 /* A successful command status clears create_out before the link comes up. */
@@ -202,24 +207,25 @@ int le_create_pending(const host_t *h)
 
 /* ---- sending -------------------------------------------------------------------- */
 
-static void smp_send(host_t *h, link_t *l, uint8_t code, const uint8_t *d, int n)
+static int smp_send(host_t *h, link_t *l, uint8_t code, const uint8_t *d, int n)
 {
     uint8_t p[72];
 
     p[0] = code;
     memcpy(p + 1, d, (size_t)n);
-    l2_send(h, l, CID_SMP, p, n + 1);
+    if (!l2_send(h, l, CID_SMP, p, n + 1)) return 0;
     l->le_s.t_smp = now_ms();
+    return 1;
 }
 
 /* Sends `n` bytes as the same bytes reversed: values held MSB first go
  * over the air LSB first. */
-static void smp_send_rev(host_t *h, link_t *l, uint8_t code, const uint8_t *msb, int n)
+static int smp_send_rev(host_t *h, link_t *l, uint8_t code, const uint8_t *msb, int n)
 {
     uint8_t v[64];
 
     smp_reverse(v, msb, (size_t)n);
-    smp_send(h, l, code, v, n);
+    return smp_send(h, l, code, v, n);
 }
 
 static void att_send(host_t *h, link_t *l, const uint8_t *req, int n)
@@ -231,12 +237,13 @@ static void att_send(host_t *h, link_t *l, const uint8_t *req, int n)
         e->req_len = n;
         e->req_tries = 0;
     }
-    e->req_tries++;
-    e->t_req = now_ms();
-    l2_send(h, l, CID_ATT, e->req, e->req_len);
+    if (l2_send(h, l, CID_ATT, e->req, e->req_len)) {
+        e->req_tries++;
+        e->t_req = now_ms();
+    }
 }
 
-static void start_encryption(host_t *h, link_t *l, const uint8_t ltk_lsb[16],
+static int start_encryption(host_t *h, link_t *l, const uint8_t ltk_lsb[16],
                              const uint8_t rand[8], uint16_t ediv)
 {
     uint8_t p[28];
@@ -245,9 +252,10 @@ static void start_encryption(host_t *h, link_t *l, const uint8_t ltk_lsb[16],
     memcpy(p + 2, rand, 8);
     put16(p + 10, ediv);
     memcpy(p + 12, ltk_lsb, 16);
-    send_cmd(h, OP_LE_START_ENCRYPTION, p, 28);
+    if (!send_cmd(h, OP_LE_START_ENCRYPTION, p, 28)) return 0;
     l->le_s.enc_sent = 1;
     l->le_s.t_enc = now_ms();
+    return 1;
 }
 
 /* ---- connecting -------------------------------------------------------------- */
@@ -337,7 +345,7 @@ void le_on_create_status(host_t *h, int status)
     e->create_out = 0;
     if (status == 0) return;
     if (status == 0x0C && e->refused < LE_BUSY_TRIES) {
-        send_cmd(h, OP_LE_CREATE_CONN_CANCEL, NULL, 0);
+        if (!send_cmd(h, OP_LE_CREATE_CONN_CANCEL, NULL, 0)) return;
         e->retry_at = now_ms() + wait[e->refused];
         e->refused++;
         log_line("le pad %s: the controller was busy with another connection attempt: "
@@ -403,6 +411,7 @@ static void on_advert(host_t *h, const uint8_t *r, int n)
 
     bond = known_pad(h, type, addr);
     if (bond) {
+        if (now_ms() >= h->pair_until && now_ms() >= bond->reconnect_until) return;
         for (i = 0; i < HOST_MAX_PADS; i++)
             if (h->links[i].used && h->links[i].le &&
                 memcmp(link_id_addr(&h->links[i]), bond->addr, 6) == 0) return;
@@ -415,34 +424,40 @@ static void on_advert(host_t *h, const uint8_t *r, int n)
 
 void le_poll(host_t *h, long now)
 {
-    int want = 0, i, j;
+    int want, i, j, connecting = 0;
+    long reconnect_until = 0;
     uint8_t p[2];
 
     if (!h->le_ok) return;
-    if (now < h->pair_until) want = 1;
-    for (i = 0; i < h->ndb && !want; i++) {
+    for (i = 0; i < h->ndb; i++) {
         int linked = 0;
         if (!h->db[i].le) continue;
         for (j = 0; j < HOST_MAX_PADS; j++)
             if (h->links[j].used && h->links[j].le &&
                 memcmp(link_id_addr(&h->links[j]), h->db[i].addr, 6) == 0) linked = 1;
-        if (!linked) want = 1;
+        if (!linked && h->db[i].reconnect_until > reconnect_until)
+            reconnect_until = h->db[i].reconnect_until;
     }
     for (i = 0; i < HOST_MAX_PADS; i++)
-        if (h->links[i].used && h->links[i].le && !h->links[i].connected) want = 0;
+        if (h->links[i].used && h->links[i].le && !h->links[i].connected) connecting = 1;
     /* Nor while a Classic pad is being called or set up: the scan takes the
      * radio all the time, and the pad, in pairing mode for a short while,
      * would not hear the call (page timeout). */
     for (i = 0; i < HOST_MAX_PADS; i++)
-        if (h->links[i].used && !h->links[i].le && !h->links[i].ready) want = 0;
+        if (h->links[i].used && !h->links[i].le && !h->links[i].ready) connecting = 1;
+    want = radio_scan_needed((radio_scan_in){
+        .now = now, .pair_until = h->pair_until,
+        .reconnect_until = reconnect_until,
+        .unlinked_saved_le = reconnect_until > now, .own_connecting = connecting });
 
     /* Sent again now and then: its reply may have gone astray. */
     if (want != h->le_scanning || (want && now - h->t_scan > T_SCAN_REFRESH)) {
         p[0] = (uint8_t)want;
         p[1] = 0;
-        send_cmd(h, OP_LE_SET_SCAN_ENABLE, p, 2);
-        h->le_scanning = want;
-        h->t_scan = now;
+        if (send_cmd(h, OP_LE_SET_SCAN_ENABLE, p, 2)) {
+            h->le_scanning = want;
+            h->t_scan = now;
+        }
     }
 }
 
@@ -467,6 +482,10 @@ void le_on_meta(host_t *h, const unsigned char *ev, int len)
         l->le_s.create_out = 0;
         l->le_s.retry_at = 0;
         l->connected = 1;
+        {
+            db_rec *saved = link_db(h, l);
+            if (saved) saved->reconnect_until = 0;
+        }
         l->handle = le16(ev + 2) & 0x0FFF;
         l->t_conn = now_ms();
         l->last_acl = l->t_conn;
@@ -491,6 +510,7 @@ void le_on_meta(host_t *h, const unsigned char *ev, int len)
         l = h->dhkey_owner;
         h->dhkey_owner = NULL;
         if (!l || !l->used) break;
+        l->result_until = 0;
         if (len >= 34 && ev[1] == 0) {
             memcpy(l->le_s.dhkey, ev + 2, 32);
             l->le_s.have_dhkey = 1;
@@ -561,19 +581,20 @@ static void load_host_irk(host_t *h)
 /* After the pad's keys, a pad that agreed to it gets ours: its identity key
  * and our public address. Some pads (the Xbox Series) take the bond as
  * unfinished without them: they keep blinking and send no input. */
-static void send_host_identity(host_t *h, link_t *l)
+static int send_host_identity(host_t *h, link_t *l)
 {
     le_link *e = &l->le_s;
     uint8_t identity[7];
 
-    if (e->identity_sent || !(e->pres[5] & e->preq[5] & 0x02)) return;
+    if (e->identity_sent || !(e->pres[5] & e->preq[5] & 0x02)) return 1;
     load_host_irk(h);
-    smp_send(h, l, SMP_ID_INFO, h->le_irk, 16);
+    if (!smp_send(h, l, SMP_ID_INFO, h->le_irk, 16)) return 0;
     identity[0] = 0;                    /* public address, in HCI order */
     memcpy(identity + 1, h->bdaddr, 6);
-    smp_send(h, l, SMP_ID_ADDR, identity, sizeof identity);
+    if (!smp_send(h, l, SMP_ID_ADDR, identity, sizeof identity)) return 0;
     e->identity_sent = 1;
     log_line("le pad %s: our identity handed over", addr_str(l->addr));
+    return 1;
 }
 
 static void bond_save(host_t *h, link_t *l)
@@ -581,7 +602,7 @@ static void bond_save(host_t *h, link_t *l)
     le_link *e = &l->le_s;
     db_rec *d;
 
-    send_host_identity(h, l);
+    if (!send_host_identity(h, l)) return;
 
     if (e->keys_got & 0x02) {           /* the pad's identity address */
         d = db_put(h, e->id_addr);
@@ -612,6 +633,7 @@ static void bond_save(host_t *h, link_t *l)
     db_save(h);
     e->bonded = 1;
     e->smp = SMP_DONE;
+    l->security_until = 0;
     log_line("le pad %s: paired (%s), keys stored", addr_str(l->addr), e->sc ? "Secure Connections" : "legacy");
 }
 
@@ -626,7 +648,7 @@ static void smp_start(host_t *h, link_t *l)
     e->preq[4] = 16;                    /* key size */
     e->preq[5] = 0x02;                  /* our identity, if the pad takes it */
     e->preq[6] = 0x03;                  /* the pad's LTK and identity */
-    smp_send(h, l, SMP_PAIRING_REQ, e->preq + 1, 6);
+    if (!smp_send(h, l, SMP_PAIRING_REQ, e->preq + 1, 6)) return;
     e->smp = SMP_WAIT_RSP;
 }
 
@@ -642,8 +664,8 @@ static void smp_step(host_t *h, link_t *l, long now)
 
     if (e->sc && e->have_pkb && !e->dhkey_asked && !h->dhkey_owner) {
         h->dhkey_owner = l;
-        send_cmd(h, OP_LE_GENERATE_DHKEY, e->pkb, 64);
-        e->dhkey_asked = 1;
+        if (send_cmd(h, OP_LE_GENERATE_DHKEY, e->pkb, 64)) e->dhkey_asked = 1;
+        else h->dhkey_owner = NULL;
     }
     if (e->smp == SMP_WAIT_DHKEY && e->have_dhkey) {
         /* Both nonces in, DHKey known: derive the keys and prove it. */
@@ -656,7 +678,7 @@ static void smp_step(host_t *h, link_t *l, long now)
         io[2] = e->preq[1];
         smp_f6(mackey, e->na, e->nb, r, io, a, b, ea);
         memcpy(e->cb, mackey, 16);      /* keep MacKey for the pad's check */
-        smp_send_rev(h, l, SMP_DHKEY_CHECK, ea, 16);
+        if (!smp_send_rev(h, l, SMP_DHKEY_CHECK, ea, 16)) return;
         e->smp = SMP_WAIT_CHECK;
     }
     if (now - e->t_smp > T_SMP_STEP) smp_fail(h, l, 0x08, "timed out");
@@ -675,13 +697,13 @@ static void on_smp(host_t *h, link_t *l, const uint8_t *d, int n)
         e->sc = (e->preq[3] & 0x08) && (d[3] & 0x08);
         e->keys_expected = d[6] & (e->sc ? 0x02 : 0x03);
         if (e->sc) {
-            smp_send(h, l, SMP_PUBLIC_KEY, h->le_pk, 64);
+            if (!smp_send(h, l, SMP_PUBLIC_KEY, h->le_pk, 64)) break;
             e->smp = SMP_WAIT_PKEY;
         } else {
             uint8_t c[16];
             rand_bytes(e->na, 16);
             legacy_confirm(h, l, e->na, c);
-            smp_send_rev(h, l, SMP_CONFIRM, c, 16);
+            if (!smp_send_rev(h, l, SMP_CONFIRM, c, 16)) break;
             e->smp = SMP_WAIT_CONFIRM;
         }
         break;
@@ -699,7 +721,7 @@ static void on_smp(host_t *h, link_t *l, const uint8_t *d, int n)
         if (e->smp != SMP_WAIT_CONFIRM || n < 17) break;
         smp_reverse(e->cb, d + 1, 16);
         e->have_cb = 1;
-        smp_send_rev(h, l, SMP_RANDOM, e->na, 16);
+        if (!smp_send_rev(h, l, SMP_RANDOM, e->na, 16)) break;
         e->smp = SMP_WAIT_RANDOM;
         break;
 
@@ -730,7 +752,7 @@ static void on_smp(host_t *h, link_t *l, const uint8_t *d, int n)
             smp_s1(tk, e->nb, e->na, stk);
             memcpy(e->ltk, stk, 16);
             smp_reverse(lsb, stk, 16);
-            start_encryption(h, l, lsb, zero, 0);
+            if (!start_encryption(h, l, lsb, zero, 0)) break;
             e->smp = SMP_ENCRYPTING;
         }
         break;
@@ -751,7 +773,7 @@ static void on_smp(host_t *h, link_t *l, const uint8_t *d, int n)
                 break;
             }
             smp_reverse(lsb, e->ltk, 16);
-            start_encryption(h, l, lsb, zero, 0);
+            if (!start_encryption(h, l, lsb, zero, 0)) break;
             e->smp = SMP_ENCRYPTING;
         }
         break;
@@ -801,6 +823,7 @@ void le_on_encryption(host_t *h, link_t *l, int status, int on)
 {
     le_link *e = &l->le_s;
 
+    l->result_until = 0;
     if (status == 0 && on) {
         if (!l->enc_on) log_line("le pad %s: link encrypted", addr_str(l->addr));
         l->enc_on = 1;
@@ -1213,7 +1236,7 @@ static void on_le_signaling(host_t *h, link_t *l, const uint8_t *d, int n)
         r[1] = d[1];
         put16(r + 2, 2);
         put16(r + 4, 0);                        /* accepted */
-        l2_send(h, l, CID_LE_SIG, r, 6);
+        if (!l2_send(h, l, CID_LE_SIG, r, 6)) return;
         put16(p, l->handle);
         memcpy(p + 2, d + 4, 8);                /* interval min, max, latency, timeout */
         put16(p + 10, 0);
@@ -1231,7 +1254,13 @@ static void on_le_signaling(host_t *h, link_t *l, const uint8_t *d, int n)
 void le_on_frame(host_t *h, link_t *l, unsigned cid, const unsigned char *d, int len)
 {
     if (cid == CID_ATT) on_att(h, l, d, len);
-    else if (cid == CID_SMP) on_smp(h, l, d, len);
+    else if (cid == CID_SMP) {
+        if (len > 0 && l->le_s.smp != SMP_IDLE && l->le_s.smp != SMP_DONE &&
+            l->le_s.smp != SMP_FAILED && !l->security_until)
+            l->security_until = now_ms() + T_SETUP;
+        on_smp(h, l, d, len);
+        if (l->le_s.smp == SMP_DONE || l->le_s.smp == SMP_FAILED) l->security_until = 0;
+    }
     else if (cid == CID_LE_SIG) on_le_signaling(h, l, d, len);
 }
 

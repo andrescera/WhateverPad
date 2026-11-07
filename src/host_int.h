@@ -137,6 +137,7 @@ typedef struct {
     uint8_t le, addr_type;
     uint16_t ediv;
     uint8_t rand[8], irk[16], has_irk;
+    long reconnect_until;            /* session-only, anchored at link retirement */
 } db_rec;
 
 typedef struct {
@@ -200,6 +201,7 @@ typedef struct {
     long t_create, t_conn;
     long last_acl, last_check;
     int check_unanswered;
+    long security_until, result_until, disconnect_until;
 
     int auth_sent, auth_ok, enc_sent, enc_on;
     int ssp_stage;                  /* pairing steps we answered: 1 key refused, 2 capabilities given, 3 confirmed */
@@ -321,6 +323,7 @@ struct host {
     long ps_restore_at;      /* putting it back failed: try again then */
     int opening, closing;
     unsigned reply_waits;    /* real synchronous/raw waits, including nested callers */
+    long command_until, reply_until, output_until, local_key_until;
     int turned_down;         /* calls of the pad itself turned down in this search */
     int fresh_left;          /* links that may still be made again in this search */
     int reject_pending;      /* one of them was just turned down: is it really a call? */

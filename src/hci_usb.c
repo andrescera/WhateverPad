@@ -72,7 +72,10 @@ typedef struct {
     int n_functions;                /* how many the chip has, for the log */
     evstream es;
     int ev_want, acl_want;          /* requested, distinct from busy/cancelling */
+    long event_until;
     const char *read_reason;
+    const char *logged_reason;
+    int read_snapshot;
     int ev_len;                     /* length asked of each event read (dialog mode) */
 
     char node[16];                  /* the device node in use */
@@ -155,6 +158,8 @@ static int xfer_start(usb_ctx *c, int index, int length)
 {
     struct usb_fs_start st;
 
+    if (c->closing || c->dead ||
+        (index < N_EVENT_RD && now_ms() >= c->event_until)) return 0;
     c->lenp[index][0] = (uint32_t)length;
     c->ep[index].nFrames = 1;
     c->ep[index].aFrames = 0;
@@ -289,12 +294,15 @@ static int stop_read(usb_ctx *c, int index)
 
 static int keep_reads_pending(usb_ctx *c)
 {
-    int i, ready = 1;
+    int i, ready = 1, pending_e = 0, pending_a = 0, cancelling = 0, snapshot;
+    const char *reason = c->read_reason ? c->read_reason : "empty";
 
+    if (now_ms() >= c->event_until) c->ev_want = 0;
     topup_reads(c);
     for (i = 0; i < N_EVENT_RD + N_ACL_RD; i++) {
         int event = i < N_EVENT_RD;
-        int wanted = !c->closing && !c->dead && (event ? c->ev_want : c->acl_want);
+        int wanted = !c->closing && !c->dead &&
+                     (event ? c->ev_want && now_ms() < c->event_until : c->acl_want);
         int opened = event ? i < c->n_event : i - N_EVENT_RD < c->n_acl;
         radio_read_action action = radio_read_next(wanted, c->busy[i], c->cancelling[i]);
 
@@ -304,33 +312,35 @@ static int keep_reads_pending(usb_ctx *c)
             if (!stop_read(c, i)) ready = 0;
         }
         if (c->cancelling[i] || !!c->busy[i] != !!wanted) ready = 0;
+        if (event) pending_e += !!c->busy[i];
+        else pending_a += !!c->busy[i];
+        cancelling += !!c->cancelling[i];
+    }
+    snapshot = c->ev_want | (c->acl_want << 1) | (pending_e << 2) |
+               (pending_a << 3) | (cancelling << 4);
+    if (snapshot != c->read_snapshot || !c->logged_reason || strcmp(reason, c->logged_reason)) {
+        log_line("usb: read plan requested %d/%d until %ld, pending %d/%d, cancelling %d (%s)",
+                 c->ev_want, c->acl_want, c->event_until, pending_e, pending_a, cancelling, reason);
+        c->read_snapshot = snapshot;
+        c->logged_reason = reason;
     }
     return ready;
 }
 
-static int op_set_reads(void *ctx, int events, int acl, const char *reason)
+static int op_set_reads(void *ctx, int events, int acl, long event_until, const char *reason)
 {
     usb_ctx *c = ctx;
-    int changed, ready, i, pending_e = 0, pending_a = 0, cancelling = 0;
+    int ready;
 
     if (events < 0 || events > RADIO_EVENT_READS || acl < 0 || acl > RADIO_ACL_READS) return 0;
     if (c->closing || c->dead) events = acl = 0;
-    changed = events != c->ev_want || acl != c->acl_want ||
-              !c->read_reason || strcmp(reason, c->read_reason) != 0;
     c->ev_want = events;
     c->acl_want = acl;
+    c->event_until = event_until;
     c->read_reason = reason;
     reap(c);                       /* nonblocking; never calls the host */
     ready = keep_reads_pending(c);
-    if (changed) {
-        for (i = 0; i < N_EVENT_RD + N_ACL_RD; i++) {
-            if (i < N_EVENT_RD) pending_e += !!c->busy[i];
-            else pending_a += !!c->busy[i];
-            cancelling += !!c->cancelling[i];
-        }
-        log_line("usb: read plan requested %d/%d, pending %d/%d, cancelling %d (%s)",
-                 events, acl, pending_e, pending_a, cancelling, reason);
-    }
+    if (events && now_ms() >= event_until) ready = 0;
     return ready && !c->dead && !c->closing;
 }
 
@@ -364,14 +374,19 @@ static int op_cmd(void *ctx, unsigned opcode, const void *params, int plen)
     return 1;
 }
 
-static int op_acl_send(void *ctx, const unsigned char *pkt, int len)
+static int op_acl_send(void *ctx, const unsigned char *pkt, int len, long *submitted_at)
 {
     usb_ctx *c = ctx;
     long deadline = now_ms() + 500;
+    long submitted, previous;
+    int wanted;
+    const char *previous_reason, *reason;
 
-    if (len > ACL_BUF) return 0;
+    if (len < 0 || len > ACL_BUF || c->dead || c->closing) return 0;
     while (c->busy[c->out_idx]) {
         reap(c);
+        keep_reads_pending(c);
+        if (c->dead || c->closing) return 0;
         if (!c->busy[c->out_idx]) break;
         if (now_ms() >= deadline) {
             /* The write never finished: the chip may take ACL on its other
@@ -393,7 +408,26 @@ static int op_acl_send(void *ctx, const unsigned char *pkt, int len)
         usleep(500);
     }
     memcpy(c->buf[c->out_idx], pkt, (size_t)len);
-    return xfer_start(c, c->out_idx, len);
+    previous = c->event_until;
+    previous_reason = c->read_reason ? c->read_reason : "empty";
+    wanted = c->ev_want;
+    submitted = now_ms();             /* after the old OUT wait, before this START */
+    deadline = radio_event_deadline(RADIO_WINDOW_OUTPUT, submitted, 0);
+    reason = previous > deadline ? previous_reason : "output";
+    if (previous > deadline) deadline = previous;
+    if (!op_set_reads(c, 1, c->acl_want, deadline, reason)) {
+        op_set_reads(c, wanted, c->acl_want, previous, previous_reason);
+        return 0;
+    }
+    submitted = now_ms();             /* admission may itself have taken time */
+    deadline = radio_event_deadline(RADIO_WINDOW_OUTPUT, submitted, 0);
+    c->event_until = previous > deadline ? previous : deadline;
+    if (!keep_reads_pending(c) || !xfer_start(c, c->out_idx, len)) {
+        op_set_reads(c, wanted, c->acl_want, previous, previous_reason);
+        return 0;
+    }
+    *submitted_at = submitted;
+    return 1;
 }
 
 static int op_pump(void *ctx, int timeout_ms)
@@ -402,14 +436,14 @@ static int op_pump(void *ctx, int timeout_ms)
     long deadline = now_ms() + timeout_ms;
 
     for (;;) {
-        int any;
+        long wake_at = deadline;
 
         if (c->dead) return -1;
-        any = reap(c);
+        if (c->ev_want && c->event_until < wake_at) wake_at = c->event_until;
+        reap(c);
         keep_reads_pending(c);
         if (c->events.count || c->acl.count) return 1;
-        if (any) continue;
-        if (now_ms() >= deadline) return 0;
+        if (now_ms() >= wake_at) return 0;
         usleep(1000);
     }
 }
@@ -434,7 +468,7 @@ static void op_event_len(void *ctx, int n)
 /* The host admits this only for an empty session and owns its deadline. */
 static void op_yield(void *ctx, int ms)
 {
-    op_set_reads(ctx, 0, 0, "yield");
+    op_set_reads(ctx, 0, 0, 0, "yield");
     log_line("usb: empty session left to the system for %d ms", ms);
 }
 
@@ -730,7 +764,6 @@ int hci_usb_open(hci_t *out)
      * events, the system's stack included. ACL goes to the other one (0x02)
      * from the start; 0x01 only if there is no other. */
     if (c->out2_open) c->out_idx = X_ACL_OUT2;
-    c->ev_want = N_EVENT_RD;
     c->ev_len = c->ev_read_len;
     for (c->n_event = 0; c->n_event < N_EVENT_RD; c->n_event++)
         if (!xfer_open(c, c->n_event, c->ep_events, ACL_BUF)) break;
@@ -740,7 +773,7 @@ int hci_usb_open(hci_t *out)
         op_close(c);
         return 0;
     }
-    if (!op_set_reads(c, RADIO_EVENT_READS, 0, "setup")) {
+    if (!op_set_reads(c, 0, 0, 0, "allocated")) {
         op_close(c);
         return 0;
     }

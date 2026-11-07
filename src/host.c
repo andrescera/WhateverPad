@@ -35,35 +35,70 @@ const char *addr_str(const unsigned char *a)
 tune_t g_tune = { 1, PS_PAIR_INTERVAL, PS_PAIR_WINDOW, 0, 8, 0, RADIO_EVENT_READS, 16 };
 
 static int pairing_busy(const host_t *h, long now);
+static link_t *link_by_handle(host_t *h, unsigned handle);
+
+static radio_reads_in read_windows(const host_t *h, long now)
+{
+    radio_reads_in in = {
+        .open = !h->dead, .closing = h->closing,
+        .reply_until = h->reply_until, .output_until = h->output_until,
+        .now = now, .yield_until = h->yield_at + T_YIELD
+    };
+    long windows[] = { h->command_until, h->pair_until,
+        h->le_pk_pending ? h->local_key_until : 0,
+        h->check_out ? radio_event_deadline(RADIO_WINDOW_RSSI, h->check_at, 0) : 0,
+        h->inquiring ? h->inq_started + (long)g_tune.inq_len * 1280 + 4000 : 0,
+        h->defer_at ? h->pair_until : 0,
+        h->repage_at ? h->pair_until : 0 };
+    int i;
+
+    for (i = 0; i < h->ndb; i++)
+        if (h->db[i].reconnect_until > in.reconnect_until)
+            in.reconnect_until = h->db[i].reconnect_until;
+    for (i = 0; i < (int)(sizeof windows / sizeof windows[0]); i++)
+        if (windows[i] > in.own_until) in.own_until = windows[i];
+    for (i = 0; i < HOST_MAX_PADS; i++) {
+        const link_t *l = &h->links[i];
+        long until;
+        if (!l->used) continue;
+        in.used_links++;
+        until = l->disconnecting ? l->disconnect_until : !l->ready ?
+                (l->connected ? l->t_conn + T_SETUP_TIMEOUT :
+                 (l->le && l->le_s.retry_at ? l->le_s.retry_at : l->t_create) +
+                 (l->le ? 8000 : T_CONN_TIMEOUT)) : 0;
+        if (l->disconnect_until > until) until = l->disconnect_until;
+        if (l->security_until > until) until = l->security_until;
+        if (l->result_until > until) until = l->result_until;
+        if (until > in.own_until) in.own_until = until;
+    }
+    return in;
+}
 
 static radio_reads_out read_plan(const host_t *h, long now)
 {
-    radio_reads_in in = {
-        .open = !h->dead, .closing = h->closing, .saved_pads = (unsigned)h->ndb,
-        .setup = h->opening, .pairing = pairing_busy(h, now) || h->inquiring,
-        .waiting = h->reply_waits || h->check_out || h->le_pk_pending ||
-                   h->ps_saved || h->le_scanning || h->reject_pending,
-        .now = now, .yield_until = h->yield_at + T_YIELD
-    };
-    int i;
-
-    for (i = 0; i < HOST_MAX_PADS; i++) {
-        if (!h->links[i].used) continue;
-        in.used_links++;
-        if (!h->links[i].ready) in.setup = 1;
-    }
+    radio_reads_in in = read_windows(h, now);
     return radio_reads_decide(in);
 }
 
 static int apply_read_plan(host_t *h)
 {
-    radio_reads_out plan = read_plan(h, now_ms());
-    const char *reason = h->dead || h->closing ? "closed" : h->opening ? "setup" :
-                         plan.acl ? "link" : pairing_busy(h, now_ms()) ? "search" :
-                         h->ndb ? "grace" : plan.events ? "wait" : "empty";
+    radio_reads_in in = read_windows(h, now_ms());
+    radio_reads_out plan = radio_reads_decide(in);
+    long until = in.own_until;
+    const char *reason = h->dead || h->closing ? "closed" :
+                         in.now < h->pair_until ? "search" :
+                         in.now < in.reply_until ? "reply" :
+                         h->check_out && plan.events ? "RSSI" :
+                         in.now < in.reconnect_until ? "grace" :
+                         in.now < in.output_until ? "output" :
+                         plan.events ? "own window" : plan.acl ? "input only" : "empty";
+
+    if (in.reply_until > until) until = in.reply_until;
+    if (in.output_until > until) until = in.output_until;
+    if (in.reconnect_until > until) until = in.reconnect_until;
 
     if (plan.events) h->yield_at = 0;    /* necessary own work ends an empty yield */
-    return h->hci.ops->set_reads(h->hci.ctx, (int)plan.events, (int)plan.acl, reason);
+    return h->hci.ops->set_reads(h->hci.ctx, (int)plan.events, (int)plan.acl, until, reason);
 }
 
 static void log_hex(const char *what, unsigned op, const unsigned char *p, int len)
@@ -79,7 +114,26 @@ static void log_hex(const char *what, unsigned op, const unsigned char *p, int l
 
 int send_cmd(host_t *h, unsigned op, const void *p, int len)
 {
+    long previous = h->command_until;
+    int short_tail = !h->reply_waits && op != 0x1405 && op != OP_DISCONNECT && op != 0x2025;
+    int ok;
+    link_t *result_link = op == 0x2026 ? h->dhkey_owner :
+        ((op == OP_AUTH_REQUESTED || op == OP_SET_ENCRYPTION || op == 0x2019) && len >= 2 ?
+         link_by_handle(h, le16(p)) : NULL);
+    long previous_result = result_link ? result_link->result_until : 0;
+
+    if (result_link) {
+        long until = now_ms() + (result_link->le ? 4000 : T_SETUP_TIMEOUT);
+        long cap = result_link->ready && result_link->security_until ?
+                   result_link->security_until : result_link->t_conn + T_SETUP_TIMEOUT;
+        if (result_link->ready && !result_link->security_until) cap = until;
+        result_link->result_until = until < cap ? until : cap;
+    }
+    if (short_tail) h->command_until = radio_event_deadline(RADIO_WINDOW_COMMAND, now_ms(), 0);
     if (h->dead || h->closing || !apply_read_plan(h)) {
+        h->command_until = previous;
+        if (result_link) result_link->result_until = previous_result;
+        if (!h->closing) apply_read_plan(h);
         log_line("command %#06x: receive prerequisite not ready", op);
         return 0;
     }
@@ -90,7 +144,13 @@ int send_cmd(host_t *h, unsigned op, const void *p, int len)
         if (op == OP_LINK_KEY_REPLY && k >= 22) memset(c + 6, 0, 16);   /* never a key in the log */
         log_hex("trace cmd", op, c, len);
     }
-    return h->hci.ops->cmd(h->hci.ctx, op, p, len);
+    ok = h->hci.ops->cmd(h->hci.ctx, op, p, len);
+    if (!ok) {
+        h->command_until = previous;
+        if (result_link) result_link->result_until = previous_result;
+        apply_read_plan(h);
+    }
+    return ok;
 }
 
 int slot_of(host_t *h, const link_t *l) { return (int)(l - h->links); }
@@ -145,6 +205,10 @@ link_t *link_new(host_t *h, const unsigned char *addr)
 
 void link_free(host_t *h, link_t *l)
 {
+    db_rec *saved = db_find(h, l->le && l->le_s.bonded ? l->le_s.id_addr : l->addr);
+    if (!h->dead && !h->closing && l->connected && saved)
+        saved->reconnect_until = radio_event_deadline(RADIO_WINDOW_RECONNECT, now_ms(), 0);
+    if (h->dhkey_owner == l) h->dhkey_owner = NULL;
     if (h->check_out && l->connected && l->handle == h->check_handle) h->check_out = 0;
     if (l->announced && h->ev.on_disconnect) h->ev.on_disconnect(h->ev.ud, slot_of(h, l));
     memset(l, 0, sizeof *l);
@@ -164,8 +228,13 @@ void link_disconnect(host_t *h, link_t *l, const char *why)
     log_line("pad %s: disconnecting (%s)", addr_str(l->addr), why);
     put16(p, l->handle);
     p[2] = 0x13;                        /* remote user terminated */
-    send_cmd(h, OP_DISCONNECT, p, 3);
-    l->disconnecting = 1;
+    l->disconnect_until = radio_event_deadline(RADIO_WINDOW_DISCONNECT, now_ms(), 0);
+    if (send_cmd(h, OP_DISCONNECT, p, 3)) {
+        l->disconnecting = 1;
+        l->security_until = l->result_until = 0;
+    } else {
+        l->disconnect_until = 0;
+    }
 }
 
 /* ---- paired-pad store ----------------------------------------------------- */
@@ -314,10 +383,11 @@ static acl_pool *pool_of(host_t *h, const link_t *l)
 int l2_send(host_t *h, link_t *l, unsigned cid, const unsigned char *d, int len)
 {
     unsigned char pkt[HCI_PKT_MAX];
+    long submitted;
     acl_pool *pool = pool_of(h, l);
     unsigned mtu = l->le && h->le_separate ? h->le_mtu : h->acl_mtu;
 
-    if (!l->connected) return 0;
+    if (!l->connected || h->dead || h->closing) return 0;
     if (8 + len > (int)sizeof pkt || (mtu && 4 + len > (int)mtu)) {
         log_line("l2cap: %d-byte frame too large", len);
         return 0;
@@ -333,7 +403,8 @@ int l2_send(host_t *h, link_t *l, unsigned cid, const unsigned char *d, int len)
     put16(pkt + 4, (unsigned)len);
     put16(pkt + 6, cid);
     memcpy(pkt + 8, d, (size_t)len);
-    if (!h->hci.ops->acl_send(h->hci.ctx, pkt, 8 + len)) return 0;
+    if (!h->hci.ops->acl_send(h->hci.ctx, pkt, 8 + len, &submitted)) return 0;
+    h->output_until = radio_event_deadline(RADIO_WINDOW_OUTPUT, submitted, 0);
 
     pool->credits--;
     if (pool->count == INFLIGHT_MAX) {
@@ -396,7 +467,7 @@ static void chan_send_cfg(host_t *h, link_t *l, chan *c)
 
     put16(r, c->dcid);
     put16(r + 2, 0);                    /* flags; no options: defaults */
-    sig_send(h, l, SIG_CFG_REQ, next_sig_id(h), r, 4);
+    if (!sig_send(h, l, SIG_CFG_REQ, next_sig_id(h), r, 4)) return;
     c->t_cfg = now_ms();
     c->cfg_tries++;
 }
@@ -416,10 +487,9 @@ static void chan_connect(host_t *h, link_t *l, chan *c)
     unsigned char r[4];
 
     if (now_ms() < c->retry_at) return;
-    chan_set(c, CH_CONNECTING);
     put16(r, c->psm);
     put16(r + 2, c->scid);
-    sig_send(h, l, SIG_CONN_REQ, next_sig_id(h), r, 4);
+    if (sig_send(h, l, SIG_CONN_REQ, next_sig_id(h), r, 4)) chan_set(c, CH_CONNECTING);
 }
 
 static void chan_close(host_t *h, link_t *l, chan *c)
@@ -486,12 +556,12 @@ static void on_signaling(host_t *h, link_t *l, const unsigned char *d, int len)
             }
             /* The pad opens its own channel: take it, even over one of
              * ours still being set up. */
+            put16(r, ch->scid);
+            put16(r + 4, 0);            /* success */
+            if (!sig_send(h, l, SIG_CONN_RSP, id, r, 8)) break;
             ch->early_cfg = 0;
             chan_set(ch, CH_CONFIG);
             ch->dcid = le16(c + 2);
-            put16(r, ch->scid);
-            put16(r + 4, 0);            /* success */
-            sig_send(h, l, SIG_CONN_RSP, id, r, 8);
             chan_send_cfg(h, l, ch);
             log_line("pad %s: accepted channel %#x", addr_str(l->addr), ch->psm);
             break;
@@ -531,7 +601,7 @@ static void on_signaling(host_t *h, link_t *l, const unsigned char *d, int len)
             if (ch->early_cfg) {
                 put16(r, ch->dcid);
                 put16(r + 2, 0); put16(r + 4, 0);
-                sig_send(h, l, SIG_CFG_RSP, ch->early_cfg_id, r, 6);
+                if (!sig_send(h, l, SIG_CFG_RSP, ch->early_cfg_id, r, 6)) break;
                 ch->early_cfg = 0;
                 ch->cfg_theirs_ok = 1;
                 chan_check_open(l, ch);
@@ -556,7 +626,7 @@ static void on_signaling(host_t *h, link_t *l, const unsigned char *d, int len)
             put16(r, ch->dcid);
             put16(r + 2, 0);
             put16(r + 4, 0);            /* success, options as asked */
-            sig_send(h, l, SIG_CFG_RSP, id, r, 6);
+            if (!sig_send(h, l, SIG_CFG_RSP, id, r, 6)) break;
             ch->cfg_theirs_ok = 1;
             chan_check_open(l, ch);
             break;
@@ -747,7 +817,7 @@ static void sdp_send_request(host_t *h, link_t *l)
     req[2] = (unsigned char)l->sdp_tid;
     req[3] = (unsigned char)((n - 5) >> 8);
     req[4] = (unsigned char)(n - 5);
-    l2_send(h, l, l->sdp.dcid, req, n);
+    if (!l2_send(h, l, l->sdp.dcid, req, n)) return;
     l->sdp_sent = 1;
     l->sdp_tries++;
     l->t_sdp = now_ms();
@@ -925,8 +995,9 @@ static int send_output(host_t *h, link_t *l)
     if (!l->ready || !l->prof->build_output) return 0;
     n = l->prof->build_output(l->pctx.bytes, &l->out, buf + 1, (int)sizeof buf - 1);
     if (n <= 0) return 0;
+    if (!send_report(h, l, buf, n)) return 0;
     l->t_out = now_ms();
-    return send_report(h, l, buf, n);
+    return 1;
 }
 
 /* Tells a Classic pad to forget this host (HID "virtual cable unplug"):
@@ -1060,7 +1131,7 @@ void init_tick(host_t *h, link_t *l, long now)
 
     n = l->prof->init_report(l->pctx.bytes, l->init_step, &l->out, buf + 1, (int)sizeof buf - 1);
     if (n > 0) {
-        send_report(h, l, buf, n);
+        if (!send_report(h, l, buf, n)) return;
         l->init_step++;
         l->t_init = now;
         return;
@@ -1145,7 +1216,7 @@ static void on_acl(host_t *h, const unsigned char *pkt, int len)
 
 static int is_banned(const host_t *h, const unsigned char *addr);
 
-static void send_io_cap_reply(host_t *h, const unsigned char *addr)
+static int send_io_cap_reply(host_t *h, const unsigned char *addr)
 {
     unsigned char p[9];
 
@@ -1153,7 +1224,7 @@ static void send_io_cap_reply(host_t *h, const unsigned char *addr)
     p[6] = 0x03;                        /* NoInputNoOutput */
     p[7] = 0x00;                        /* no OOB data */
     p[8] = 0x04;                        /* general bonding, no MITM */
-    send_cmd(h, OP_IO_CAP_REPLY, p, 9);
+    return send_cmd(h, OP_IO_CAP_REPLY, p, 9);
 }
 
 static void pair_with(host_t *h, const unsigned char *rec)
@@ -1606,6 +1677,10 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
             break;
         }
         l->connected = 1;
+        {
+            db_rec *saved = db_find(h, l->addr);
+            if (saved) saved->reconnect_until = 0;
+        }
         l->handle = le16(ev + 3) & 0x0FFF;
         l->t_conn = now_ms();
         l->last_acl = l->t_conn;
@@ -1620,6 +1695,7 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
 
     case 0x06:  /* Authentication Complete: status, handle */
         if (len < 5 || !(l = link_by_handle(h, le16(ev + 3)))) break;
+        l->security_until = l->result_until = 0;
         l->ssp_stage = 0;
         if (ev[2] == 0) {
             l->auth_ok = 1;
@@ -1639,6 +1715,7 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
 
     case 0x08:  /* Encryption Change: status, handle, enabled */
         if (len < 6 || !(l = link_by_handle(h, le16(ev + 3)))) break;
+        l->security_until = l->result_until = 0;
         if (l->le) {
             le_on_encryption(h, l, ev[2], ev[5]);
             break;
@@ -1651,6 +1728,7 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
 
     case 0x30:  /* Encryption Key Refresh Complete: status, handle */
         if (len < 5 || !(l = link_by_handle(h, le16(ev + 3))) || !l->le) break;
+        l->security_until = l->result_until = 0;
         le_on_encryption(h, l, ev[2], ev[2] == 0);
         break;
 
@@ -1719,7 +1797,7 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
                         long hold = now_ms() + T_TURNDOWN_WAIT + T_CONN_TIMEOUT + 5000;
                         memcpy(r, l->addr, 6);
                         r[6] = 0x0D;            /* limited resources: it may call again later */
-                        send_cmd(h, OP_REJECT_CONNECTION, r, 7);
+                        if (!send_cmd(h, OP_REJECT_CONNECTION, r, 7)) break;
                         memcpy(h->reject_addr, l->addr, 6);
                         h->reject_pending = 1;
                         h->turned_down++;
@@ -1765,6 +1843,7 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
 
     case 0x16:  /* PIN Code Request: legacy pairing */
         if (len < 8 || !(l = link_by_addr(h, ev + 2))) break;
+        if (!l->security_until) l->security_until = now_ms() + T_SETUP_TIMEOUT;
         memset(p, 0, sizeof p);
         memcpy(p, ev + 2, 6);
         if (pin_is_address(h, l)) {
@@ -1783,7 +1862,8 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x17:  /* Link Key Request */
-        if (len < 8 || !link_by_addr(h, ev + 2)) break;
+        if (len < 8 || !(l = link_by_addr(h, ev + 2))) break;
+        if (!l->security_until) l->security_until = now_ms() + T_SETUP_TIMEOUT;
         {
             db_rec *r = db_find(h, ev + 2);
             if (r) {
@@ -1791,7 +1871,7 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
                 memcpy(p + 6, r->key, 16);
                 send_cmd(h, OP_LINK_KEY_REPLY, p, 22);
             } else {
-                send_cmd(h, OP_LINK_KEY_NEG_REPLY, ev + 2, 6);
+                if (!send_cmd(h, OP_LINK_KEY_NEG_REPLY, ev + 2, 6)) break;
                 l = link_by_addr(h, ev + 2);
                 if (l) { l->ssp_stage = 1; l->t_ssp = now_ms(); }
             }
@@ -1800,6 +1880,7 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
 
     case 0x18:  /* Link Key Notification: addr, key, type */
         if (len < 25 || !(l = link_by_addr(h, ev + 2))) break;
+        if (!l->security_until) l->security_until = now_ms() + T_SETUP_TIMEOUT;
         {
             db_rec *r = db_put(h, ev + 2);
             memcpy(r->key, ev + 8, 16);
@@ -1811,14 +1892,16 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
 
     case 0x31:  /* IO Capability Request */
         if (len < 8 || !(l = link_by_addr(h, ev + 2))) break;
-        send_io_cap_reply(h, ev + 2);
+        if (!l->security_until) l->security_until = now_ms() + T_SETUP_TIMEOUT;
+        if (!send_io_cap_reply(h, ev + 2)) break;
         l->ssp_stage = 2;
         l->t_ssp = now_ms();
         break;
 
     case 0x33:  /* User Confirmation Request */
         if (len < 8 || !(l = link_by_addr(h, ev + 2))) break;
-        send_cmd(h, OP_USER_CONFIRM_REPLY, ev + 2, 6);
+        if (!l->security_until) l->security_until = now_ms() + T_SETUP_TIMEOUT;
+        if (!send_cmd(h, OP_USER_CONFIRM_REPLY, ev + 2, 6)) break;
         l->ssp_stage = 3;
         break;
 
@@ -1852,11 +1935,11 @@ static void link_step(host_t *h, link_t *l, long now)
     if (l->ssp_stage && l->ssp_stage < 3 && !l->auth_ok && now - l->t_ssp > T_SSP_STALL) {
         if (l->ssp_stage == 1) {
             log_line("pad %s: no capability request after the key was refused; answering it anyway", addr_str(l->addr));
-            send_io_cap_reply(h, l->addr);
+            if (!send_io_cap_reply(h, l->addr)) return;
             l->ssp_stage = 2;
         } else {
             log_line("pad %s: no confirmation request after our capabilities; confirming anyway", addr_str(l->addr));
-            send_cmd(h, OP_USER_CONFIRM_REPLY, l->addr, 6);
+            if (!send_cmd(h, OP_USER_CONFIRM_REPLY, l->addr, 6)) return;
             l->ssp_stage = 3;
         }
         l->t_ssp = now;
@@ -1870,8 +1953,7 @@ static void link_step(host_t *h, link_t *l, long now)
     if (!l->auth_ok) {
         if (!l->auth_sent && now - l->t_conn >= (l->pairing ? 0 : T_SELF_AUTH)) {
             put16(p, l->handle);
-            send_cmd(h, OP_AUTH_REQUESTED, p, 2);
-            l->auth_sent = 1;
+            if (send_cmd(h, OP_AUTH_REQUESTED, p, 2)) l->auth_sent = 1;
         }
         return;
     }
@@ -1879,8 +1961,7 @@ static void link_step(host_t *h, link_t *l, long now)
         if (!l->enc_sent && now - l->t_auth_ok >= (l->pairing ? 0 : T_SELF_ENCRYPT)) {
             put16(p, l->handle);
             p[2] = 1;
-            send_cmd(h, OP_SET_ENCRYPTION, p, 3);
-            l->enc_sent = 1;
+            if (send_cmd(h, OP_SET_ENCRYPTION, p, 3)) l->enc_sent = 1;
         }
         return;
     }
@@ -2139,13 +2220,14 @@ void host_poll(host_t *h, int timeout_ms)
             if (action == RADIO_LINK_GIVE_UP) {
                 log_line("pad %s: the chip gave no answer about this link, letting it go", addr_str(l->addr));
                 p[2] = 0x13;
-                if (!l->disconnecting) send_cmd(h, OP_DISCONNECT, p, 3);
+                if (!l->disconnecting) link_disconnect(h, l, "link checks unanswered");
                 link_free(h, l);
             } else {
                 h->check_out = 1;
                 h->check_handle = l->handle;
-                h->check_at = l->last_check = now;
-                send_cmd(h, 0x1405, p, 2);
+                h->check_at = now;
+                if (send_cmd(h, 0x1405, p, 2)) l->last_check = now;
+                else h->check_out = 0;
             }
             break;
         }
@@ -2375,12 +2457,14 @@ int host_forget_all(host_t *h)
 int hci_sync(host_t *h, unsigned op, const void *p, int plen)
 {
     int attempt, ok = 0;
+    long enclosing = h->reply_until;
 
     if (h->dead || h->closing || yielding(h, now_ms())) return 0;
     h->reply_waits++;
     for (attempt = 1; attempt <= 3; attempt++) {
-        long deadline = now_ms() + (attempt == 3 ? 3000 : 1000);
+        long deadline = radio_event_deadline(RADIO_WINDOW_SYNC, now_ms(), attempt);
 
+        h->reply_until = deadline > enclosing ? deadline : enclosing;
         h->cc_op = 0;
         if (!send_cmd(h, op, p, plen)) goto done;
         while (h->cc_op != op && now_ms() < deadline) pump(h, 20);
@@ -2395,57 +2479,10 @@ int hci_sync(host_t *h, unsigned op, const void *p, int plen)
         h->hci.ops->diag(h->hci.ctx);
     }
 done:
+    h->reply_until = enclosing;
     h->reply_waits--;
     apply_read_plan(h);
     return ok;
-}
-
-/* Diagnostics only: reads a setting of the controller (a read command, which
- * changes nothing) and writes its reply to the log, to compare the
- * controller as the system leaves it after a plain restart and after turning
- * Bluetooth off and on in the settings. */
-static void chip_read(host_t *h, const char *name, unsigned op, const void *p, int plen)
-{
-    char hex[3 * 40 + 1];
-    int i, n;
-
-    hci_sync(h, op, p, plen);
-    if (h->cc_op != op || h->cc_len < 6) {
-        log_line("chip: %s: no reply", name);
-        return;
-    }
-    n = h->cc_len - 6;
-    for (i = 0; i < n && i < 40; i++) snprintf(hex + 3 * i, 4, "%02x ", h->cc[6 + i]);
-    hex[3 * (i < 40 ? i : 40)] = 0;
-    log_line("chip: %s: status %#04x%s %s", name, h->cc[5], n > 40 ? " (first 40 bytes)" : "", hex);
-}
-
-static void chip_report(host_t *h)
-{
-    static const unsigned char page1[1] = { 1 };
-
-    chip_read(h, "version", 0x1001, NULL, 0);
-    chip_read(h, "features", 0x1003, NULL, 0);
-    chip_read(h, "scan enable", 0x0C19, NULL, 0);
-    chip_read(h, "page timeout", 0x0C17, NULL, 0);
-    chip_read(h, "connection accept timeout", 0x0C15, NULL, 0);
-    chip_read(h, "page scan activity", 0x0C1B, NULL, 0);
-    chip_read(h, "page scan type", 0x0C46, NULL, 0);
-    chip_read(h, "inquiry scan activity", 0x0C1D, NULL, 0);
-    chip_read(h, "inquiry scan type", 0x0C42, NULL, 0);
-    chip_read(h, "inquiry mode", 0x0C44, NULL, 0);
-    chip_read(h, "current IAC LAP", 0x0C39, NULL, 0);
-    chip_read(h, "inquiry response tx power", 0x0C58, NULL, 0);
-    chip_read(h, "class of device", 0x0C23, NULL, 0);
-    chip_read(h, "simple pairing mode", 0x0C55, NULL, 0);
-    chip_read(h, "AFH assessment mode", 0x0C48, NULL, 0);
-    chip_read(h, "default link policy", 0x080E, NULL, 0);
-    chip_read(h, "LE host support", 0x0C6C, NULL, 0);
-    chip_read(h, "local name", 0x0C14, NULL, 0);
-    chip_read(h, "extended inquiry response", 0x0C51, NULL, 0);
-    chip_read(h, "supported commands", 0x1002, NULL, 0);
-    chip_read(h, "buffer size", 0x1005, NULL, 0);
-    chip_read(h, "local extended features p1", 0x1004, page1, 1);
 }
 
 /* Prepares the controller, changing as little of it as it can. The
@@ -2498,7 +2535,6 @@ static int setup(host_t *h)
 
     if (hci_sync(h, OP_READ_BD_ADDR, NULL, 0) && h->cc_len >= 12) memcpy(h->bdaddr, h->cc + 6, 6);
     log_line("controller address %s", addr_str(h->bdaddr));
-    chip_report(h);
     le_setup(h);
     return 1;
 }
@@ -2628,11 +2664,14 @@ int host_tune_json(char *out, int n)
 
 int host_raw_cmd(host_t *h, unsigned op, const unsigned char *p, int plen, unsigned char *reply, int *rlen)
 {
-    long deadline = now_ms() + 2000;
+    long deadline = radio_event_deadline(RADIO_WINDOW_RAW, now_ms(), 0);
+    long enclosing;
 
     *rlen = 0;
     if (!h || h->dead || h->closing || yielding(h, now_ms()) ||
         op == 0x0C03 || plen < 0 || plen > 255) return 0;     /* never a Reset */
+    enclosing = h->reply_until;
+    h->reply_until = deadline > enclosing ? deadline : enclosing;
     h->reply_waits++;
     log_hex("dialog: command", op, p, plen);
     h->cc_op = 0;
@@ -2646,10 +2685,12 @@ int host_raw_cmd(host_t *h, unsigned op, const unsigned char *p, int plen, unsig
     memcpy(reply, h->cc + 5, (size_t)*rlen);
     log_hex("dialog: reply", op, reply, *rlen);
     h->reply_waits--;
+    h->reply_until = enclosing;
     apply_read_plan(h);
     return 1;
 failed:
     h->reply_waits--;
+    h->reply_until = enclosing;
     apply_read_plan(h);
     return 0;
 }

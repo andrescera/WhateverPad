@@ -11,7 +11,7 @@ typedef struct hci_ops {
     /* Sends an HCI command. Returns 0 on a transport error. */
     int  (*cmd)(void *ctx, unsigned opcode, const void *params, int plen);
     /* Sends one ACL packet, 4-byte header included. Returns 0 on error. */
-    int  (*acl_send)(void *ctx, const unsigned char *pkt, int len);
+    int  (*acl_send)(void *ctx, const unsigned char *pkt, int len, long *submitted_at);
     /* Waits up to timeout_ms for incoming packets. Returns 1 if any queued,
      * 0 if none, -1 if the transport is gone (the device went away, as it
      * does across rest mode). */
@@ -35,7 +35,7 @@ typedef struct hci_ops {
     /* Applies both receive demands without dispatching host callbacks.
      * Returns 1 only when requested reads are armed (or zero is quiescent);
      * pending cancellation or a START/STOP error returns 0. */
-    int  (*set_reads)(void *ctx, int events, int acl, const char *reason);
+    int  (*set_reads)(void *ctx, int events, int acl, long event_until, const char *reason);
     /* Optional: the length asked of each event read. One packet (the
      * default) splits a long event among whoever reads; a larger one ends on
      * the event's short last packet, so each read holds whole events. */

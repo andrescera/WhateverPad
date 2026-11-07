@@ -17,10 +17,25 @@ radio_action radio_decide(radio_input in);
 
 typedef struct {
     int open, closing;
-    unsigned used_links, saved_pads;
-    int setup, pairing, waiting;
+    unsigned used_links;
     long now, yield_until;
+    long own_until, reply_until, output_until, reconnect_until;
 } radio_reads_in;
+
+typedef enum {
+    RADIO_WINDOW_COMMAND, RADIO_WINDOW_SYNC, RADIO_WINDOW_RAW,
+    RADIO_WINDOW_RSSI, RADIO_WINDOW_DISCONNECT, RADIO_WINDOW_OUTPUT,
+    RADIO_WINDOW_RECONNECT, RADIO_WINDOW_LOCAL_KEY
+} radio_window_kind;
+
+long radio_event_deadline(radio_window_kind kind, long started, int attempt);
+
+typedef struct {
+    long now, pair_until, reconnect_until;
+    int unlinked_saved_le, own_connecting;
+} radio_scan_in;
+
+int radio_scan_needed(radio_scan_in in);
 
 enum { RADIO_EVENT_READS = 1, RADIO_ACL_READS = 1 };
 

@@ -1,15 +1,37 @@
 #include "radio.h"
 
+long radio_event_deadline(radio_window_kind kind, long started, int attempt)
+{
+    switch (kind) {
+    case RADIO_WINDOW_COMMAND: return started + 100;
+    case RADIO_WINDOW_SYNC: return started + (attempt == 3 ? 3000 : 1000);
+    case RADIO_WINDOW_RAW:
+    case RADIO_WINDOW_RSSI:
+    case RADIO_WINDOW_DISCONNECT: return started + 2000;
+    case RADIO_WINDOW_OUTPUT: return started + 60;
+    case RADIO_WINDOW_RECONNECT: return started + 30000;
+    case RADIO_WINDOW_LOCAL_KEY: return started + 4000;
+    }
+    return started;
+}
+
+int radio_scan_needed(radio_scan_in in)
+{
+    return !in.own_connecting && (in.now < in.pair_until ||
+           (in.unlinked_saved_le && in.now < in.reconnect_until));
+}
+
 radio_reads_out radio_reads_decide(radio_reads_in in)
 {
     radio_reads_out out = { 0 };
     int needed;
 
     if (!in.open || in.closing) return out;
-    needed = in.used_links || in.saved_pads || in.setup || in.pairing || in.waiting;
+    needed = in.now < in.own_until || in.now < in.reply_until ||
+             in.now < in.output_until || in.now < in.reconnect_until;
     out.events = needed ? RADIO_EVENT_READS : 0;
     out.acl = in.used_links ? RADIO_ACL_READS : 0;
-    out.may_yield = !needed && in.now > in.yield_until;
+    out.may_yield = !in.used_links && !needed && in.now > in.yield_until;
     return out;
 }
 
