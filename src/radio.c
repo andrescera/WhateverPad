@@ -1,5 +1,26 @@
 #include "radio.h"
 
+radio_reads_out radio_reads_decide(radio_reads_in in)
+{
+    radio_reads_out out = { 0 };
+    int needed;
+
+    if (!in.open || in.closing) return out;
+    needed = in.used_links || in.saved_pads || in.setup || in.pairing || in.waiting;
+    out.events = needed ? RADIO_EVENT_READS : 0;
+    out.acl = in.used_links ? RADIO_ACL_READS : 0;
+    out.may_yield = !needed && in.now > in.yield_until;
+    return out;
+}
+
+radio_read_action radio_read_next(int wanted, int busy, int cancelling)
+{
+    if (cancelling) return RADIO_READ_WAIT;
+    if (wanted && !busy) return RADIO_READ_START;
+    if (!wanted && busy) return RADIO_READ_STOP;
+    return RADIO_READ_NONE;
+}
+
 radio_action radio_decide(radio_input in)
 {
     if (in.trying) return RADIO_NOTHING;

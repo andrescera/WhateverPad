@@ -32,7 +32,39 @@ const char *addr_str(const unsigned char *a)
 /* mask_conn is off by default: leaving Connection Request out is not proven
  * to hand the call to the system, and could keep a DualSense from reconnecting
  * (external audit, 9 Oct). It stays as a dialog-mode experiment. */
-tune_t g_tune = { 1, PS_PAIR_INTERVAL, PS_PAIR_WINDOW, 0, 8, 0, HOST_EV_READS, 16 };
+tune_t g_tune = { 1, PS_PAIR_INTERVAL, PS_PAIR_WINDOW, 0, 8, 0, RADIO_EVENT_READS, 16 };
+
+static int pairing_busy(const host_t *h, long now);
+
+static radio_reads_out read_plan(const host_t *h, long now)
+{
+    radio_reads_in in = {
+        .open = !h->dead, .closing = h->closing, .saved_pads = (unsigned)h->ndb,
+        .setup = h->opening, .pairing = pairing_busy(h, now) || h->inquiring,
+        .waiting = h->reply_waits || h->check_out || h->le_pk_pending ||
+                   h->ps_saved || h->le_scanning || h->reject_pending,
+        .now = now, .yield_until = h->yield_at + T_YIELD
+    };
+    int i;
+
+    for (i = 0; i < HOST_MAX_PADS; i++) {
+        if (!h->links[i].used) continue;
+        in.used_links++;
+        if (!h->links[i].ready) in.setup = 1;
+    }
+    return radio_reads_decide(in);
+}
+
+static int apply_read_plan(host_t *h)
+{
+    radio_reads_out plan = read_plan(h, now_ms());
+    const char *reason = h->dead || h->closing ? "closed" : h->opening ? "setup" :
+                         plan.acl ? "link" : pairing_busy(h, now_ms()) ? "search" :
+                         h->ndb ? "grace" : plan.events ? "wait" : "empty";
+
+    if (plan.events) h->yield_at = 0;    /* necessary own work ends an empty yield */
+    return h->hci.ops->set_reads(h->hci.ctx, (int)plan.events, (int)plan.acl, reason);
+}
 
 static void log_hex(const char *what, unsigned op, const unsigned char *p, int len)
 {
@@ -45,21 +77,11 @@ static void log_hex(const char *what, unsigned op, const unsigned char *p, int l
     else log_line("%s: %s(len %d)", what, hex, len);
 }
 
-/* With fewer event reads kept while idle (dialog mode), a command opens them
- * all again for a while, so that its reply is read. */
-static void reads_for(host_t *h, int n)
-{
-    if (n == h->reads_now || !h->hci.ops->event_reads) return;
-    h->hci.ops->event_reads(h->hci.ctx, n);
-    log_line("usb: %d event reads kept (%s)", n, n >= HOST_EV_READS ? "all" : "idle: the rest left to the system");
-    h->reads_now = n;
-}
-
 int send_cmd(host_t *h, unsigned op, const void *p, int len)
 {
-    if (h->reads_now < HOST_EV_READS) {
-        h->full_reads_until = now_ms() + 2000;
-        reads_for(h, HOST_EV_READS);
+    if (h->dead || h->closing || !apply_read_plan(h)) {
+        log_line("command %#06x: receive prerequisite not ready", op);
+        return 0;
     }
     if (g_tune.trace) {
         unsigned char c[64];
@@ -126,6 +148,7 @@ void link_free(host_t *h, link_t *l)
     if (h->check_out && l->connected && l->handle == h->check_handle) h->check_out = 0;
     if (l->announced && h->ev.on_disconnect) h->ev.on_disconnect(h->ev.ud, slot_of(h, l));
     memset(l, 0, sizeof *l);
+    if (!h->closing) apply_read_plan(h);
 }
 
 void link_disconnect(host_t *h, link_t *l, const char *why)
@@ -1162,7 +1185,11 @@ static void pair_with(host_t *h, const unsigned char *rec)
     p[9] = 0;
     put16(p + 10, le16(rec + 11) | 0x8000);   /* clock offset, valid */
     p[12] = 1;                          /* allow role switch */
-    send_cmd(h, OP_CREATE_CONNECTION, p, 13);
+    if (!send_cmd(h, OP_CREATE_CONNECTION, p, 13)) {
+        log_line("pad %s: connection attempt not sent", addr_str(l->addr));
+        link_free(h, l);
+        return;
+    }
     {
         char hex[3 * 14 + 1];
         int k;
@@ -1518,21 +1545,11 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
                     log_line("incoming connection from %s (class %02x%02x%02x): not ours, left to the system",
                              addr_str(ev + 2), ev[10], ev[9], ev[8]);
                 }
-                /* This event came to us, so the system never saw the call:
-                 * stand aside for a while, for the system to get the pad's
-                 * next attempt (about 22 s later). Not while one of our pads
-                 * is being linked; once the pause ends, the next call starts another. */
-                /* Never while searching: the pause would blind the search for
-                 * the pad being paired. */
-                if (h->hci.ops->yield && now_ms() >= h->pair_until && !h->pair_pending_s &&
-                    now_ms() - h->yield_at > T_YIELD) {
-                    int k, linking = 0;
-                    for (k = 0; k < HOST_MAX_PADS; k++)
-                        if (h->links[k].used && !h->links[k].ready) linking = 1;
-                    if (!linking) {
-                        h->yield_at = now_ms();
-                        h->hci.ops->yield(h->hci.ctx, T_YIELD);
-                    }
+                /* A pause cannot return this event. Admit it only when no
+                 * own link, search, saved-pad grace or result needs reads. */
+                if (h->hci.ops->yield && read_plan(h, now_ms()).may_yield) {
+                    h->yield_at = now_ms();
+                    h->hci.ops->yield(h->hci.ctx, T_YIELD);
                 }
                 break;
             }
@@ -1560,7 +1577,11 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         }
         l->cod = (uint32_t)ev[8] | (uint32_t)ev[9] << 8 | (uint32_t)ev[10] << 16;
         p[6] = 0x00;                    /* become central, as a host does */
-        send_cmd(h, OP_ACCEPT_CONNECTION, p, 7);
+        if (!send_cmd(h, OP_ACCEPT_CONNECTION, p, 7)) {
+            log_line("pad %s: incoming attempt not accepted", addr_str(l->addr));
+            link_free(h, l);
+            break;
+        }
         log_line("pad %s: reconnecting", addr_str(ev + 2));
         break;
 
@@ -1660,6 +1681,7 @@ static void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x0F:  /* Command Status: status, credits, opcode */
+        if (len >= 6 && le16(ev + 4) == 0x2025 && ev[2] != 0) h->le_pk_pending = 0;
         if (len >= 6 && le16(ev + 4) == OP_INQUIRY) {
             log_line("inquiry: controller answered status %#04x", ev[2]);
             if (ev[2] == 0x0C) {
@@ -1922,16 +1944,16 @@ static void pump(host_t *h, int timeout_ms)
     unsigned char buf[HCI_PKT_MAX];
     int n;
 
+    apply_read_plan(h);
     if (h->hci.ops->pump(h->hci.ctx, timeout_ms) < 0) h->dead = 1;
     if (h->ev.idle) h->ev.idle(h->ev.ud);
     while ((n = h->hci.ops->next_event(h->hci.ctx, buf, (int)sizeof buf)) > 0) {
-        h->last_rx = now_ms();
         on_event(h, buf, n);
     }
     while ((n = h->hci.ops->next_acl(h->hci.ctx, buf, (int)sizeof buf)) > 0) {
-        h->last_rx = now_ms();
         on_acl(h, buf, n);
     }
+    apply_read_plan(h);
 }
 
 static void start_inquiry(host_t *h)
@@ -2076,7 +2098,7 @@ static int radio_wanted(const host_t *h, long now)
  * command now would get no reply. */
 static int yielding(const host_t *h, long now)
 {
-    return h->yield_at && now - h->yield_at < T_YIELD;
+    return h->yield_at && now - h->yield_at < T_YIELD && !read_plan(h, now).events;
 }
 
 void host_poll(host_t *h, int timeout_ms)
@@ -2088,12 +2110,6 @@ void host_poll(host_t *h, int timeout_ms)
 
     pump(h, timeout_ms);
     now = now_ms();
-    /* Event reads: all of them while pairing or waiting for a reply; while
-     * idle, as many as the dialog mode says (all, unless changed). */
-    if (!h->dead) {
-        int busy = pairing_busy(h, now) || now < h->full_reads_until;
-        reads_for(h, busy ? HOST_EV_READS : g_tune.idle_reads);
-    }
     /* First of all, so that what follows sees any event its replies brought. */
     if (!h->dead && !yielding(h, now)) {
         if (radio_wanted(h, now)) {
@@ -2141,26 +2157,6 @@ void host_poll(host_t *h, int timeout_ms)
             !h->links[i].le) linking = 1;
     }
     le_poll(h, now);
-
-    /* A controller that stopped answering (rest mode can leave the USB
-     * device open but deaf) is probed, and given up if still silent. */
-    /* While the events are left to the system on purpose (see yield), the
-     * silence is ours: no probing, or the controller would be declared lost
-     * and Bluetooth reopened in the middle of a search. */
-    if (h->yield_at && now - h->yield_at < T_YIELD + T_PROBE_IDLE) {
-        h->probes = 0;
-    } else if (now - h->last_rx > T_PROBE_IDLE) {
-        if (h->probes >= PROBE_TRIES && now - h->probe_at > T_PROBE_WAIT) {
-            if (!h->dead) log_line("controller silent after %d probes: transport lost", h->probes);
-            h->dead = 1;
-        } else if (h->probes < PROBE_TRIES && now - h->probe_at > T_PROBE_WAIT) {
-            send_cmd(h, OP_READ_BUFFER_SIZE, NULL, 0);     /* any reply will do */
-            h->probe_at = now;
-            h->probes++;
-        }
-    } else {
-        h->probes = 0;
-    }
 
     /* Keep searching through the pairing window, one pad at a time. */
     /* The end-of-inquiry event can be lost on the way (another reader of the
@@ -2210,6 +2206,7 @@ void host_poll(host_t *h, int timeout_ms)
         send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
         h->inquiring = 0;
     }
+    apply_read_plan(h);
 }
 
 int host_pair(host_t *h, int seconds)
@@ -2227,14 +2224,14 @@ int host_pair(host_t *h, int seconds)
         h->repage_left = 0;
         h->pair_pending_s = 0;
         h->pair_until = now;
+        apply_read_plan(h);
         return 1;
     }
 
     /* During a pause for the system (see yield) our event reads are stopped:
      * a search now would hear nothing until it ends and lose that part of
-     * its window. It waits, and then gets its whole window. The pause itself
-     * is kept: it protects the console's DualSense. */
-    if (h->yield_at && now - h->yield_at < T_YIELD) {
+     * its window. It waits, and then gets its whole window. */
+    if (yielding(h, now)) {
         h->pair_pending_s = seconds;
         h->pair_wait_until = h->yield_at + T_YIELD;
         log_line("pairing: waits %ld s for the pause for the system to end, then searches for %d s",
@@ -2245,6 +2242,7 @@ int host_pair(host_t *h, int seconds)
     h->pair_until = now + (long)seconds * 1000;
     h->search_started = now;
     log_line("pairing: searching for %d s", seconds);
+    apply_read_plan(h);
     return 1;
 }
 
@@ -2283,7 +2281,7 @@ int host_pause_left(const host_t *h)
 {
     long left;
 
-    if (!h->yield_at) return 0;
+    if (!yielding(h, now_ms())) return 0;
     left = T_YIELD - (now_ms() - h->yield_at);
     return left > 0 ? (int)((left + 999) / 1000) : 0;
 }
@@ -2376,22 +2374,30 @@ int host_forget_all(host_t *h)
  * safe to repeat. */
 int hci_sync(host_t *h, unsigned op, const void *p, int plen)
 {
-    int attempt;
+    int attempt, ok = 0;
 
+    if (h->dead || h->closing || yielding(h, now_ms())) return 0;
+    h->reply_waits++;
     for (attempt = 1; attempt <= 3; attempt++) {
         long deadline = now_ms() + (attempt == 3 ? 3000 : 1000);
 
         h->cc_op = 0;
-        if (!send_cmd(h, op, p, plen)) return 0;
+        if (!send_cmd(h, op, p, plen)) goto done;
         while (h->cc_op != op && now_ms() < deadline) pump(h, 20);
-        if (h->cc_op == op) return h->cc_len > 5 && h->cc[5] == 0;
+        if (h->cc_op == op) {
+            ok = h->cc_len > 5 && h->cc[5] == 0;
+            goto done;
+        }
     }
     log_line("command %#06x: no reply", op);
     if (!h->diag_done && h->hci.ops->diag) {
         h->diag_done = 1;
         h->hci.ops->diag(h->hci.ctx);
     }
-    return 0;
+done:
+    h->reply_waits--;
+    apply_read_plan(h);
+    return ok;
 }
 
 /* Diagnostics only: reads a setting of the controller (a read command, which
@@ -2467,7 +2473,6 @@ static int setup(host_t *h)
     unsigned char scan[1];
 
     h->scan_orig = h->scan_set = -1;
-    h->reads_now = HOST_EV_READS;
     if (!hci_sync(h, OP_READ_BUFFER_SIZE, NULL, 0) || h->cc_len < 13) return 0;
     h->acl_mtu = le16(h->cc + 6);
     h->br.credits = h->br.max = (int)le16(h->cc + 9);
@@ -2518,8 +2523,9 @@ host_t *host_open(hci_t hci, const char *db_path, const host_events *ev)
     }
     db_load(h);
     ban_load(h);
-    h->last_rx = now_ms();
+    h->opening = 1;
     if (!setup(h)) {
+        h->opening = 0;
         free(h);
         return NULL;
     }
@@ -2527,6 +2533,8 @@ host_t *host_open(hci_t hci, const char *db_path, const host_events *ev)
      * chip, which then refuses ours ("command disallowed") for a while. Ending
      * a search that is not running is harmless. */
     send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
+    h->opening = 0;
+    apply_read_plan(h);
     return h;
 }
 
@@ -2539,6 +2547,7 @@ void host_close(host_t *h)
 
     if (!h) return;
     deadline = now_ms() + 1000;
+    h->closing = 1;
     if (h->hci.ops->stop_reads) h->hci.ops->stop_reads(h->hci.ctx);
     in.dead = h->dead;
     for (i = 0; i < HOST_MAX_PADS; i++) {
@@ -2594,7 +2603,7 @@ int host_tune_set(host_t *h, const char *name, long v)
         if (h) h->mask_set = 1;
     } else if (strcmp(name, "inq_len") == 0 && v >= 1 && v <= 0x30) {
         g_tune.inq_len = (int)v;
-    } else if (strcmp(name, "idle_reads") == 0 && v >= 0 && v <= HOST_EV_READS) {
+    } else if (strcmp(name, "idle_reads") == 0 && v == RADIO_EVENT_READS) {
         g_tune.idle_reads = (int)v;
     } else if (strcmp(name, "ev_len") == 0 && v >= 8 && v <= 1024) {
         g_tune.ev_len = (int)v;
@@ -2622,17 +2631,25 @@ int host_raw_cmd(host_t *h, unsigned op, const unsigned char *p, int plen, unsig
     long deadline = now_ms() + 2000;
 
     *rlen = 0;
-    if (!h || h->dead || op == 0x0C03 || plen < 0 || plen > 255) return 0;     /* never a Reset */
+    if (!h || h->dead || h->closing || yielding(h, now_ms()) ||
+        op == 0x0C03 || plen < 0 || plen > 255) return 0;     /* never a Reset */
+    h->reply_waits++;
     log_hex("dialog: command", op, p, plen);
     h->cc_op = 0;
-    if (!send_cmd(h, op, p, plen)) return 0;
+    if (!send_cmd(h, op, p, plen)) goto failed;
     while (h->cc_op != op && now_ms() < deadline) pump(h, 20);
     if (h->cc_op != op || h->cc_len < 6) {
         log_line("dialog: command %04x: no Command Complete (see the log for a Command Status)", op);
-        return 0;
+        goto failed;
     }
     *rlen = h->cc_len - 5;
     memcpy(reply, h->cc + 5, (size_t)*rlen);
     log_hex("dialog: reply", op, reply, *rlen);
+    h->reply_waits--;
+    apply_read_plan(h);
     return 1;
+failed:
+    h->reply_waits--;
+    apply_read_plan(h);
+    return 0;
 }

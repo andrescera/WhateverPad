@@ -15,6 +15,28 @@ typedef struct {
 
 radio_action radio_decide(radio_input in);
 
+typedef struct {
+    int open, closing;
+    unsigned used_links, saved_pads;
+    int setup, pairing, waiting;
+    long now, yield_until;
+} radio_reads_in;
+
+enum { RADIO_EVENT_READS = 1, RADIO_ACL_READS = 1 };
+
+typedef struct {
+    unsigned events, acl;
+    int may_yield;
+} radio_reads_out;
+
+radio_reads_out radio_reads_decide(radio_reads_in in);
+
+typedef enum {
+    RADIO_READ_NONE, RADIO_READ_START, RADIO_READ_STOP, RADIO_READ_WAIT
+} radio_read_action;
+
+radio_read_action radio_read_next(int wanted, int busy, int cancelling);
+
 #define RADIO_LINK_SILENT_MS 20000L
 #define RADIO_LINK_CHECK_TRIES 3
 typedef enum { RADIO_LINK_NOTHING, RADIO_LINK_CHECK, RADIO_LINK_GIVE_UP } radio_link_action;

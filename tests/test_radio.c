@@ -235,6 +235,110 @@ static void pending_le_table(void)
     }
 }
 
+static void read_schedule_table(void)
+{
+    /* Part B times are captured; deadline +/- 1 and empty/multi-pad states
+     * are contract variations, not additional console observations. */
+    static const struct {
+        const char *name;
+        radio_reads_in in;
+        unsigned events, acl;
+        int may_yield;
+    } cases[] = {
+        { "closed at 31437683", { .now = 31437683 }, 0, 0, 0 },
+        { "closed with stale own flags", { .used_links = 1, .saved_pads = 1, .setup = 1 }, 0, 0, 0 },
+        { "setup 31761543, seven 1021-byte buffers", { .open = 1, .setup = 1, .now = 31761543 }, 1, 0, 0 },
+        { "search 31763670", { .open = 1, .pairing = 1, .now = 31763670 }, 1, 0, 0 },
+        { "search one ms before full window", { .open = 1, .pairing = 1, .now = 31823669 }, 1, 0, 0 },
+        { "Create 31772967", { .open = 1, .used_links = 1, .setup = 1, .now = 31772967 }, 1, 1, 0 },
+        { "Create CS success 31772971", { .open = 1, .used_links = 1, .setup = 1, .now = 31772971 }, 1, 1, 0 },
+        { "connection complete 31780566", { .open = 1, .used_links = 1, .setup = 1, .now = 31780566 }, 1, 1, 0 },
+        { "authentication 31781474", { .open = 1, .used_links = 1, .setup = 1, .now = 31781474 }, 1, 1, 0 },
+        { "encryption 31781506", { .open = 1, .used_links = 1, .setup = 1, .now = 31781506 }, 1, 1, 0 },
+        { "ready and search 31783291", { .open = 1, .used_links = 1, .pairing = 1, .now = 31783291 }, 1, 1, 0 },
+        { "first 17-byte input 31783299", { .open = 1, .used_links = 1, .pairing = 1, .now = 31783299 }, 1, 1, 0 },
+        { "ready idle, foreign request 31915545", { .open = 1, .used_links = 1, .saved_pads = 1, .now = 31915545 }, 1, 1, 0 },
+        { "second foreign request 31962844", { .open = 1, .used_links = 1, .saved_pads = 1, .now = 31962844 }, 1, 1, 0 },
+        { "linked before yield expiry", { .open = 1, .used_links = 1, .now = 31945544, .yield_until = 31945545 }, 1, 1, 0 },
+        { "linked at yield expiry", { .open = 1, .used_links = 1, .now = 31945545, .yield_until = 31945545 }, 1, 1, 0 },
+        { "linked second expiry", { .open = 1, .used_links = 1, .now = 31992844, .yield_until = 31992844 }, 1, 1, 0 },
+        { "empty queued Pair before expiry", { .open = 1, .now = 31992843, .yield_until = 31992844 }, 0, 0, 0 },
+        { "empty at expiry, strict spacing", { .open = 1, .now = 31992844, .yield_until = 31992844 }, 0, 0, 0 },
+        { "empty after expiry", { .open = 1, .now = 31992845, .yield_until = 31992844 }, 0, 0, 1 },
+        { "third sync wait beyond 2000ms", { .open = 1, .waiting = 1, .now = 31765554 }, 1, 0, 0 },
+        { "saved grace 32022680", { .open = 1, .saved_pads = 1, .now = 32022680 }, 1, 0, 0 },
+        { "old probe time 32042683", { .open = 1, .saved_pads = 1, .now = 32042683 }, 1, 0, 0 },
+        { "closing 32052679 overrides flags", { .open = 1, .closing = 1, .used_links = 1, .saved_pads = 1, .setup = 1, .pairing = 1, .waiting = 1, .now = 32052679 }, 0, 0, 0 },
+        { "two pads share one ACL read", { .open = 1, .used_links = 2, .now = 31783299 }, 1, 1, 0 },
+        { "P256 or RSSI wait", { .open = 1, .waiting = 1, .now = 31951970 }, 1, 0, 0 },
+        { "restoration", { .open = 1, .waiting = 1, .now = 32022680 }, 1, 0, 0 },
+    };
+    static const long probe_times[] = { 1321225, 1341260, 1361265, 1363268, 1365270 };
+    unsigned i;
+
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        radio_reads_in in = cases[i].in;
+        radio_reads_out out;
+        out = radio_reads_decide(in);
+        printf("radio reads: %s\n", cases[i].name);
+        CHECK(out.events == cases[i].events);
+        CHECK(out.acl == cases[i].acl);
+        CHECK(out.may_yield == cases[i].may_yield);
+        CHECK(radio_reads_decide(in).events == cases[i].events);
+    }
+    for (i = 0; i < sizeof probe_times / sizeof probe_times[0]; i++) {
+        radio_reads_out out = radio_reads_decide((radio_reads_in){
+            .open = 1, .used_links = 1, .now = probe_times[i] });
+        printf("radio reads: Run2 probe time %ld\n", probe_times[i]);
+        CHECK(out.events == 1);
+        CHECK(out.acl == 1);
+    }
+}
+
+static void read_slot_table(void)
+{
+    static const struct {
+        int wanted, busy, cancelling;
+        radio_read_action want;
+    } cases[] = {
+        { 0, 0, 0, RADIO_READ_NONE }, { 1, 0, 0, RADIO_READ_START },
+        { 1, 1, 0, RADIO_READ_NONE }, { 0, 1, 0, RADIO_READ_STOP },
+        { 0, 1, 1, RADIO_READ_WAIT }, { 1, 1, 1, RADIO_READ_WAIT },
+        { 1, 0, 1, RADIO_READ_WAIT }, { 0, 0, 1, RADIO_READ_WAIT },
+    };
+    unsigned i;
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++)
+        CHECK(radio_read_next(cases[i].wanted, cases[i].busy, cases[i].cancelling) == cases[i].want);
+}
+
+static void captured_rssi_controls(void)
+{
+    /* Complete bytes from Part B; handle 1 and outstanding=0 vary the
+     * predicate's input, not the recorded reply. */
+    static const unsigned char ok_f0[] = { 0x0e, 7, 1, 5, 0x14, 0, 2, 0, 0xf0 };
+    static const unsigned char ok_fe[] = { 0x0e, 7, 1, 5, 0x14, 0, 2, 0, 0xfe };
+    static const unsigned char gone[] = { 0x0e, 7, 1, 5, 0x14, 2, 2, 0, 0x7f };
+    static const unsigned char unmatched[] = { 0x0f, 4, 0, 1, 4, 8 };
+
+    CHECK(radio_rssi_reply_gone(ok_f0, sizeof ok_f0, 1, 2) == 0);
+    CHECK(radio_rssi_reply_gone(ok_fe, sizeof ok_fe, 1, 2) == 0);
+    CHECK(radio_rssi_reply_gone(unmatched, sizeof unmatched, 1, 2) == 0);
+    CHECK(radio_rssi_reply_gone(gone, sizeof gone, 1, 2) == 1);
+    CHECK(radio_rssi_reply_gone(gone, sizeof gone, 1, 1) == 0);
+    CHECK(radio_rssi_reply_gone(gone, sizeof gone, 0, 2) == 0);
+}
+
+static void idle_read_cap(void)
+{
+    CHECK(host_tune_set(NULL, "idle_reads", 1) == 1);
+    CHECK(host_tune_set(NULL, "idle_reads", 0) == 0);
+    CHECK(g_tune.idle_reads == 1);
+    CHECK(host_tune_set(NULL, "idle_reads", 40) == 0);
+    CHECK(g_tune.idle_reads == 1);
+    CHECK(host_tune_set(NULL, "idle_reads", 2) == 0);
+    CHECK(g_tune.idle_reads == 1);
+}
+
 int main(void)
 {
     lifecycle_table();
@@ -243,6 +347,10 @@ int main(void)
     host_busy_table();
     goodbye_table();
     pending_le_table();
+    read_schedule_table();
+    read_slot_table();
+    captured_rssi_controls();
+    idle_read_cap();
     printf("radio: %d CHECKs, %d failed\n", g_checks, g_fail);
     return g_fail != 0;
 }

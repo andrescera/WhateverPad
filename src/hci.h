@@ -1,8 +1,6 @@
 /* The HCI transport: commands out, events and ACL packets in.
  *
- * The host stack only sees these operations, so the same code runs on the
- * console (hci_usb.c, the PS5's Bluetooth chip) and in the tests (a
- * simulated controller and pad).
+ * The host stack uses the console transport in hci_usb.c.
  */
 #ifndef PH_HCI_H
 #define PH_HCI_H
@@ -27,17 +25,17 @@ typedef struct hci_ops {
      * (device, traffic counts, samples). Called once when the controller
      * does not answer, to find out why. NULL: nothing to say. */
     void (*diag)(void *ctx);
-    /* Optional: stops taking the controller's events for ms milliseconds, so
-     * that the system's driver, which reads the same endpoint, gets them all
-     * meanwhile (ACL data keeps coming). NULL: not supported. */
+    /* Optional: records an admitted empty-session pause of ms milliseconds.
+     * The host owns the deadline and keeps both receive demands zero. */
     void (*yield)(void *ctx, int ms);
     /* Optional: how many of the reads it wanted could not be opened because
      * another process holds the controller's transfers (0: all of them, or
      * not supported). The transport keeps trying to open them. */
     int  (*missing_reads)(void *ctx);
-    /* Optional: keeps at most n event reads pending (0 to all). The events
-     * nobody of ours waits for are then left to the system's own reads. */
-    void (*event_reads)(void *ctx, int n);
+    /* Applies both receive demands without dispatching host callbacks.
+     * Returns 1 only when requested reads are armed (or zero is quiescent);
+     * pending cancellation or a START/STOP error returns 0. */
+    int  (*set_reads)(void *ctx, int events, int acl, const char *reason);
     /* Optional: the length asked of each event read. One packet (the
      * default) splits a long event among whoever reads; a larger one ends on
      * the event's short last packet, so each read holds whole events. */

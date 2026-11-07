@@ -186,7 +186,8 @@ void le_setup(host_t *h)
     }
     hci_sync(h, OP_LE_SET_SCAN_PARAMS, scan, 7);
     /* Answered by an LE event; without it, pairing falls back to legacy. */
-    send_cmd(h, OP_LE_READ_LOCAL_P256, NULL, 0);
+    h->le_pk_pending = 1;
+    if (!send_cmd(h, OP_LE_READ_LOCAL_P256, NULL, 0)) h->le_pk_pending = 0;
 }
 
 /* A successful command status clears create_out before the link comes up. */
@@ -273,7 +274,7 @@ static void le_connect(host_t *h, uint8_t type, const uint8_t *addr, db_rec *bon
         l->pairing = 1;
     }
     le_create(h, l);
-    log_line("le pad %s: connecting%s", addr_str(addr), bond ? "" : " to pair");
+    if (l->used) log_line("le pad %s: connecting%s", addr_str(addr), bond ? "" : " to pair");
 }
 
 /* Asks the controller to connect to the pad. */
@@ -282,7 +283,11 @@ static void le_create(host_t *h, link_t *l)
     uint8_t p[25], off[2] = { 0, 0 };
 
     /* Some controllers will not scan and connect at once. */
-    send_cmd(h, OP_LE_SET_SCAN_ENABLE, off, 2);
+    if (!send_cmd(h, OP_LE_SET_SCAN_ENABLE, off, 2)) {
+        log_line("le pad %s: connection attempt not sent", addr_str(l->addr));
+        link_free(h, l);
+        return;
+    }
     h->le_scanning = 0;
 
     put16(p, 0x0060);                   /* scan interval */
@@ -297,7 +302,11 @@ static void le_create(host_t *h, link_t *l)
     put16(p + 19, 200);                 /* supervision timeout 2 s */
     put16(p + 21, 0);
     put16(p + 23, 0);
-    send_cmd(h, OP_LE_CREATE_CONN, p, 25);
+    if (!send_cmd(h, OP_LE_CREATE_CONN, p, 25)) {
+        log_line("le pad %s: connection attempt not sent", addr_str(l->addr));
+        link_free(h, l);
+        return;
+    }
     l->le_s.create_out = 1;
     l->le_s.retry_at = 0;
     l->t_create = now_ms();
@@ -469,6 +478,7 @@ void le_on_meta(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x08:  /* Read Local P-256 Public Key Complete */
+        h->le_pk_pending = 0;
         if (len >= 66 && ev[1] == 0) {
             memcpy(h->le_pk, ev + 2, 64);
             h->le_pk_ok = 1;
