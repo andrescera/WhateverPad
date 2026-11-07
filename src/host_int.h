@@ -73,8 +73,7 @@
 #define T_INTR_AFTER     500    /* interrupt channel after control */
 #define T_CONN_TIMEOUT 20000    /* paging a pad */
 #define T_SETUP_TIMEOUT 30000   /* connection to ready */
-#define T_YIELD         30000   /* events left to the system after a call that is not ours: longer than a
-                                   * DualSense's ~22 s between attempts, so its next one reaches the system */
+#define T_YIELD         30000   /* empty-session pause after a foreign call; no native-delivery guarantee */
 #define T_CHAN_CONNECT  2500
 #define T_CFG_RESEND    1200
 #define CFG_TRIES          6
@@ -89,22 +88,18 @@
 #define SDP_Q_IDS          1    /* Device ID: vendor and product */
 #define SDP_Q_DESC         2    /* HID report descriptor, for the generic profile */
 #define SDP_RECORDS        8    /* service records looked at when asking in two steps */
-#define T_PROBE_IDLE   20000    /* nothing heard for this long: probe */
 #define T_SSP_STALL      3000   /* pairing step answered but the next event never came: answer the next step anyway */
 #define REPAGE_TRIES        2   /* extra calls to a pad that did not answer the first one (page timeout) */
 #define T_REPAGE_WAIT     500   /* between a failed call and the next */
 #define PS_PAIR_INTERVAL 0x0800 /* page scan while pairing: every 1.28 s (R1)... */
 #define PS_PAIR_WINDOW   0x0012 /* ...for 11.25 ms, the system's own light window */
 #define T_PS_CHECK       3000   /* while pairing, how often the page scan is looked at again */
-#define HOST_EV_READS      40   /* event reads the USB transport keeps (all of them) */
 #define T_PS_CHECK_IDLE  30000  /* with pads connected and no pairing, how often the page scan is looked at */
 #define TURNDOWN_TRIES      3   /* calls of the pad itself turned down in one search, to call it instead */
 #define T_TURNDOWN_WAIT  2000   /* between turning its call down and calling it (0.6.19: 700 was too soon for the 8BitDo) */
 #define FRESH_LINK_TRIES    1   /* links dropped and made again in one search when the pad has no resources for a channel */
 #define T_FRESH_LINK     3000   /* between dropping such a link and calling again */
 #define T_EIR_WAIT     20000    /* a pad found with an empty answer: wait this long for a complete one before calling it */
-#define T_PROBE_WAIT    2000    /* between probes */
-#define PROBE_TRIES        3
 
 /* ACL flow control on the shared controller: a few Number Of Completed
  * Packets reports go to the system's driver, so a packet without a report
@@ -142,6 +137,7 @@ typedef struct {
     uint8_t le, addr_type;
     uint16_t ediv;
     uint8_t rand[8], irk[16], has_irk;
+    long reconnect_until;            /* session-only, anchored at link retirement */
 } db_rec;
 
 typedef struct {
@@ -203,6 +199,9 @@ typedef struct {
     unsigned handle;
     int pairing;            /* we found it in pairing mode */
     long t_create, t_conn;
+    long last_acl, last_check;
+    int check_unanswered;
+    long security_until, result_until, disconnect_until;
 
     int auth_sent, auth_ok, enc_sent, enc_on;
     int ssp_stage;                  /* pairing steps we answered: 1 key refused, 2 capabilities given, 3 confirmed */
@@ -287,6 +286,7 @@ struct host {
     unsigned char bdaddr[6];        /* our address */
     unsigned char le_pk[64];        /* our P-256 public key, as sent */
     int le_pk_ok;
+    int le_pk_pending;
     uint8_t le_irk[16];             /* this console's identity key, kept in <db>.irk */
     uint8_t le_rest_addr[6];        /* an LE pad left alone for a while after refusals */
     uint8_t pin_addr[6];            /* a pad that refused "0000": its next PIN is our address */
@@ -321,15 +321,17 @@ struct host {
     int mask_set;            /* our event mask is on the controller */
     unsigned ps_set_iv, ps_set_win; /* the light page scan we wrote */
     long ps_restore_at;      /* putting it back failed: try again then */
-    int reads_now;           /* event reads the transport keeps now */
-    long full_reads_until;   /* a command was sent: all reads until its reply can come */
+    int opening, closing;
+    unsigned reply_waits;    /* real synchronous/raw waits, including nested callers */
+    long command_until, reply_until, output_until, local_key_until;
     int turned_down;         /* calls of the pad itself turned down in this search */
     int fresh_left;          /* links that may still be made again in this search */
     int reject_pending;      /* one of them was just turned down: is it really a call? */
     unsigned char reject_addr[6];
     int ps_restore_tries;
-    long last_rx, probe_at; /* liveness: anything heard, last probe */
-    int probes;
+    int check_out;
+    unsigned check_handle;
+    long check_at;
 };
 
 
@@ -340,7 +342,7 @@ typedef struct {
     int mask_conn;              /* leave calls to the console (Connection Request) to the system */
     int inq_len;                /* inquiry length, in units of 1.28 s */
     int trace;                  /* write every HCI event and command to the log */
-    int idle_reads;             /* event reads kept while not pairing (all: 40) */
+    int idle_reads;             /* supported event-depth cap: 1 */
     int ev_len;                 /* bytes asked of each event read (16: one packet, as always) */
 } tune_t;
 extern tune_t g_tune;
@@ -372,7 +374,7 @@ void le_on_frame(host_t *h, link_t *l, unsigned cid, const unsigned char *d, int
 void le_on_encryption(host_t *h, link_t *l, int status, int on);
 void le_step(host_t *h, link_t *l, long now);
 void le_poll(host_t *h, long now);
-void le_shutdown(host_t *h);
+int le_create_pending(const host_t *h);
 void le_on_create_status(host_t *h, int status);
 int  le_send_report(host_t *h, link_t *l, const unsigned char *rep, int len);
 

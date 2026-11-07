@@ -15,6 +15,42 @@ the start-up notification, on the web page, and in the binary
 - README en inglés y en español (`README.md` y `README.es.md`), cada uno con un enlace al otro.
 - Se eliminan la guía de trabajo con una IA y las README de los demás idiomas.
 
+## 0.9.8-beta (7 November 2026 / 7 noviembre 2026)
+
+- Requests zero event reads while a connected controller is only sending input; one shared ACL IN read remains for that input.
+- Reads the chip for events only in bounded windows when WhateverPad itself sends something or is connecting, searching, handling security or allowing a saved controller to reconnect.
+- Removes the optional startup diagnostic queries; required setup and USB failure diagnostics remain.
+- A controller switched off may take longer to disappear because its disconnect event can arrive outside those windows.
+
+- Solicita cero lecturas de eventos mientras un mando conectado solo envía entradas; conserva una lectura ACL IN compartida para recibirlas.
+- Lee los eventos del chip solo en ventanas limitadas cuando WhateverPad envía algo o está conectando, buscando, gestionando la seguridad o dando margen para reconectar un mando guardado.
+- Elimina las consultas opcionales de diagnóstico al arrancar; mantiene la configuración necesaria y el diagnóstico de fallos USB.
+- Un mando apagado puede tardar más en desaparecer porque su evento de desconexión puede llegar fuera de esas ventanas.
+
+## 0.9.7-beta (7 November 2026 / 7 noviembre 2026)
+
+- Keeps at most one event read and one shared ACL IN read. ACL reception starts before an own connection attempt and stops after the last own link is freed.
+- Removes the automatic background Read Buffer Size probe and the temporary increase in read counts.
+- Keeps event reception for own work, connected controllers and saved-controller reconnect grace; foreign requests do not pause it while a controller is connected.
+- The `idle_reads` diagnostic setting is capped at 1: accepts 1 and rejects 0 or values above 1.
+
+- Mantiene como máximo una lectura de eventos y una lectura ACL IN compartida. La recepción ACL empieza antes de un intento de conexión propio y termina al liberar el último enlace propio.
+- Elimina la consulta automática de Read Buffer Size en segundo plano y el aumento temporal del número de lecturas.
+- Mantiene la recepción de eventos durante el trabajo propio, con mandos conectados y durante el margen de reconexión de los mandos guardados; las solicitudes ajenas no la pausan mientras haya un mando conectado.
+- El ajuste de diagnóstico `idle_reads` queda limitado a 1: acepta 1 y rechaza 0 o valores superiores a 1.
+
+## 0.9.6-beta (6 November 2026 / 6 noviembre 2026)
+
+- Bluetooth stays closed until Pair is pressed and closes by itself after 30 s with no controller connected and no Pair search running.
+- Stop releases Bluetooth first and waits for no reply, keeping normal shutdown within a few seconds.
+- A lost-link check lets go of a silent link when the chip reports it gone or after three unanswered checks with no controller data.
+- The page shows when Bluetooth is off and explains the DualSense rule: switch it on before Pair and leave it on while a controller is connected; if it gets stuck after Bluetooth closes, restart the console.
+
+- El Bluetooth permanece cerrado hasta pulsar Emparejar y se cierra solo tras 30 s sin ningún mando conectado ni búsqueda de Emparejar en marcha.
+- Apagar libera primero el Bluetooth y no espera ninguna respuesta, para terminar normalmente en unos segundos.
+- Una comprobación de enlaces perdidos suelta un enlace silencioso cuando el chip indica que ya no existe o tras tres comprobaciones sin respuesta ni datos del mando.
+- La página muestra cuándo está apagado el Bluetooth y explica la regla del DualSense: encenderlo antes de Emparejar y dejarlo encendido mientras haya un mando conectado; si se queda colgado después de cerrar el Bluetooth, reiniciar la consola.
+
 ## 0.9.5-beta (14 October 2026 / 14 octubre 2026)
 
 The same program as 0.9.1-beta; only the version number changes. What is new is that **the whole source code is public** (GPL-3.0-or-later), with `tools/live.sh` (the commands to talk to WhateverPad over the local network) and an issue template for controller reports. Not in the source tree: the internal notes, the old ELFs and the icon tools.
