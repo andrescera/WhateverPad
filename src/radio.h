@@ -5,6 +5,10 @@ int may_continue(int stop, int web_stop, int power);
 typedef enum { OPEN_ABORT, OPEN_RETRY, OPEN_PUBLISH, OPEN_RELEASE } open_action;
 open_action opening_result(int running, int opened);
 
+typedef enum { DROP_WAIT, DROP_LOCAL, DROP_CONFIRMED } drop_action;
+/* status -1: no terminal event; deadline zero: submission failed. */
+drop_action disconnect_outcome(long now, long deadline, int status);
+
 typedef enum { RADIO_NOTHING, RADIO_OPEN, RADIO_CLOSE } radio_action;
 #define RADIO_LINGER_MS 30000L
 

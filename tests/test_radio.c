@@ -45,6 +45,56 @@ static void opening_stop_table(void)
     CHECK(opening_result(1, 1) == OPEN_PUBLISH);
 }
 
+static long tick;
+static long test_time(void) { return tick; }
+
+static void removed(void *ud, int slot)
+{
+    CHECK(slot == 0);
+    (*(int *)ud)++;
+}
+
+static void disconnect_table(void)
+{
+    /* D: request at 1000, traffic at 2999, lost or late terminal. */
+    const unsigned char acl[] = { 2, 0x20, 4, 0, 0, 0, 0, 0 };
+    const unsigned char complete[] = { 5, 4, 0, 2, 0, 0x13 };
+    int count = 0;
+    host_t h = { .ev = { .running = stop_requested, .on_disconnect = removed, .ud = &count } };
+    link_t *l = h.links;
+    long end = radio_event_deadline(RADIO_WINDOW_DISCONNECT, 1000, 0);
+    puts("C04: disconnect retirement");
+    CHECK(disconnect_outcome(2999, end, -1) == DROP_WAIT);
+    CHECK(disconnect_outcome(2999, end, 0) == DROP_CONFIRMED);
+    CHECK(disconnect_outcome(2999, end, 1) == DROP_LOCAL);
+    CHECK(disconnect_outcome(3000, end, -1) == DROP_LOCAL);
+    CHECK(disconnect_outcome(3000, end, 0) == DROP_LOCAL);
+    CHECK(disconnect_outcome(1000, 0, -1) == DROP_LOCAL);
+    ph_clock_hook = test_time;
+    tick = 2999;
+    *l = (link_t){ .used=1, .connected=1, .announced=1, .handle=2,
+                   .disconnecting=1, .disconnect_until=end };
+    h.repage_at = 4000;
+    on_acl(&h, acl, sizeof acl);
+    link_step(&h, l, tick);
+    CHECK(l->used && !count);
+    link_step(&h, l, ++tick);
+    CHECK(!l->used && count == 1 && !h.repage_at);
+    on_event(&h, complete, sizeof complete);
+    CHECK(!l->used && count == 1);
+    *l = (link_t){ .used=1, .connected=1, .le=1, .announced=1, .handle=2 };
+    link_disconnect(&h, l, "unsent");
+    link_step(&h, l, tick);
+    CHECK(!l->used && count == 2);
+    /* D: confirmed before expiry preserves the scheduled retry. */
+    tick = 2999;
+    *l = (link_t){ .used=1, .connected=1, .handle=2, .disconnecting=1, .disconnect_until=end };
+    h.repage_at = 4000;
+    on_event(&h, complete, sizeof complete);
+    CHECK(!l->used && h.repage_at == 4000);
+    ph_clock_hook = NULL;
+}
+
 static void lifecycle_table(void)
 {
     static const struct {
@@ -491,6 +541,7 @@ static void idle_read_cap(void)
 int main(void)
 {
     opening_stop_table();
+    disconnect_table();
     lifecycle_table();
     link_check_table();
     rssi_reply_table();

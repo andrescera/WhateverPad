@@ -512,7 +512,7 @@ void le_on_meta(host_t *h, const unsigned char *ev, int len)
     case 0x09:  /* Generate DHKey Complete */
         l = h->dhkey_owner;
         h->dhkey_owner = NULL;
-        if (!l || !l->used) break;
+        if (!l || !l->used || l->disconnecting) break;
         l->result_until = 0;
         if (len >= 34 && ev[1] == 0) {
             memcpy(l->le_s.dhkey, ev + 2, 32);

@@ -12,6 +12,12 @@ open_action opening_result(int running, int opened)
     return opened ? OPEN_PUBLISH : OPEN_RETRY;
 }
 
+drop_action disconnect_outcome(long now, long deadline, int status)
+{
+    if (!deadline || now >= deadline || status > 0) return DROP_LOCAL;
+    return status == 0 ? DROP_CONFIRMED : DROP_WAIT;
+}
+
 long radio_event_deadline(radio_window_kind kind, long started, int attempt)
 {
     switch (kind) {
