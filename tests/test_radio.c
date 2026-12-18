@@ -45,6 +45,45 @@ static void opening_stop_table(void)
     CHECK(opening_result(1, 1) == OPEN_PUBLISH);
 }
 
+static void inquiry_ownership_table(void)
+{
+    /* D: foreign status admitted during setup, Stop at ordinary send.
+     * Also cover late release after opening and a submitted own search. */
+    const unsigned char busy[] = { 0x0f, 4, 0x0c, 1, 1, 4 };
+    const unsigned char ok[] = { 0x0f, 4, 0, 1, 1, 4 };
+    const unsigned char rejected[] = { 0x0f, 4, 1, 1, 1, 4 };
+    const unsigned char done[] = { 1, 1, 0 };
+    const unsigned char complete[] = { 0x0e, 4, 1, 1, 4, 0 };
+    radio_cmd cmds[RADIO_CMD_MAX];
+    host_t h = { .opening = 1, .ev.running = stop_requested };
+    int n;
+
+    CHECK(!inquiry_status_owned(0, OP_INQUIRY));
+    CHECK(inquiry_status_owned(1, OP_INQUIRY));
+    CHECK(!inquiry_status_owned(1, OP_INQUIRY_CANCEL));
+    on_event(&h, busy, sizeof busy);
+    n = host_goodbye(&h, cmds);
+    printf("C03: interrupted opening goodbyes=%d first=%#06x\n", n, n ? cmds[0].op : 0);
+    CHECK(n == 0 && !h.inquiring);
+    on_event(&h, complete, sizeof complete);
+    CHECK(!h.cc_op && !h.inquiring);
+    h.opening = 0;
+    on_event(&h, busy, sizeof busy);
+    CHECK(host_goodbye(&h, cmds) == 0);
+    h.inquiring = INQUIRY_PENDING;
+    CHECK(host_goodbye(&h, cmds) == 1 && cmds[0].op == OP_INQUIRY_CANCEL);
+    on_event(&h, ok, sizeof ok);
+    on_event(&h, rejected, sizeof rejected);
+    CHECK(h.inquiring == INQUIRY_ACTIVE);
+    CHECK(host_goodbye(&h, cmds) == 1 && cmds[0].op == OP_INQUIRY_CANCEL);
+    on_event(&h, done, sizeof done);
+    on_event(&h, busy, sizeof busy);
+    CHECK(host_goodbye(&h, cmds) == 0);
+    h.inquiring = INQUIRY_PENDING;
+    on_event(&h, busy, sizeof busy);
+    CHECK(h.inquiring == INQUIRY_BUSY && host_goodbye(&h, cmds) == 0);
+}
+
 static long tick;
 static long test_time(void) { return tick; }
 
@@ -625,6 +664,7 @@ static void idle_read_cap(void)
 int main(void)
 {
     opening_stop_table();
+    inquiry_ownership_table();
     disconnect_table();
     check_failure_table();
     setup_deadline_table();

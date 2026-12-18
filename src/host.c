@@ -1268,6 +1268,11 @@ static int send_io_cap_reply(host_t *h, const unsigned char *addr)
     return send_cmd(h, OP_IO_CAP_REPLY, p, 9);
 }
 
+static int owns_inquiry(const host_t *h)
+{
+    return h->inquiring == INQUIRY_PENDING || h->inquiring == INQUIRY_ACTIVE;
+}
+
 static void pair_with(host_t *h, const unsigned char *rec)
 {
     unsigned char p[13];
@@ -1288,7 +1293,7 @@ static void pair_with(host_t *h, const unsigned char *rec)
     l->cod = (uint32_t)rec[8] | (uint32_t)rec[9] << 8 | (uint32_t)rec[10] << 16;
     memcpy(h->last_call, rec, sizeof h->last_call);
     if (!h->in_repage) h->repage_left = REPAGE_TRIES;      /* a new call gets its extra tries */
-    if (h->inquiring) send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
+    if (owns_inquiry(h)) send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
     h->inquiring = 0;
 
     memcpy(p, rec, 6);
@@ -1606,7 +1611,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
     trace_linking(h, ev, len);
     switch (ev[0]) {
     case 0x01:  /* Inquiry Complete */
-        if (len != 3) break;            /* a damaged event: not an end of inquiry */
+        if (!h->inquiring || len != 3 || ev[1] != 1) break;
         log_line("inquiry: finished (status %#04x)", ev[2]);
         /* Something is always in range (at home, a TV at least): a whole
          * round with nothing heard means the radio is busy elsewhere. The
@@ -1790,6 +1795,8 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x0E:  /* Command Complete: credits, opcode, return parameters */
+        if (len >= 5 && le16(ev + 3) == OP_INQUIRY &&
+            h->inquiring != INQUIRY_PENDING) break;
         if (len >= 5 && le16(ev + 3) == 0x1405) {
             if (len < 8 || ev[1] + 2 != len || !h->check_out ||
                 le16(ev + 6) != h->check_handle ||
@@ -1813,17 +1820,15 @@ void on_event(host_t *h, const unsigned char *ev, int len)
 
     case 0x0F:  /* Command Status: status, credits, opcode */
         if (len >= 6 && le16(ev + 4) == 0x2025 && ev[2] != 0) h->le_pk_pending = 0;
-        if (len >= 6 && le16(ev + 4) == OP_INQUIRY) {
+        if (len == 6 && ev[1] == 4 &&
+            inquiry_status_owned(h->inquiring == INQUIRY_PENDING, le16(ev + 4))) {
             log_line("inquiry: controller answered status %#04x", ev[2]);
             if (ev[2] == 0x0C) {
-                /* Command disallowed: an inquiry is already running, probably one
-                 * an earlier run left on the chip. Stop it and wait for its end
-                 * instead of asking again at once. */
-                h->inquiring = 1;
+                /* Keep the existing wait, but a refused search is not ours to cancel. */
+                h->inquiring = INQUIRY_BUSY;
                 h->inq_started = now_ms();
-                send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
-            } else if (ev[2] != 0) {
-                h->inquiring = 0;
+            } else {
+                h->inquiring = ev[2] ? INQUIRY_IDLE : INQUIRY_ACTIVE;
             }
         }
         if (len >= 6 && le16(ev + 4) == 0x200D) {     /* LE: its own handling */
@@ -2108,7 +2113,7 @@ static void start_inquiry(host_t *h)
 
     if (send_cmd(h, OP_INQUIRY, inq, 5)) {
         h->round_heard = 0;
-        h->inquiring = 1;
+        h->inquiring = INQUIRY_PENDING;
         h->inq_started = now_ms();
         log_line("inquiry: started");
     } else {
@@ -2318,7 +2323,7 @@ void host_poll(host_t *h, int timeout_ms)
      * chip's events takes a piece of it): an inquiry lasts about 10 s, so one
      * that has gone on for 14 s is over, and the search must carry on. */
     if (h->inquiring && now - h->inq_started > (long)g_tune.inq_len * 1280 + 4000) {
-        send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
+        if (owns_inquiry(h)) send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
         h->inquiring = 0;
     }
     if (h->defer_at && now >= h->pair_until) {
@@ -2358,7 +2363,7 @@ void host_poll(host_t *h, int timeout_ms)
     }
     if (now < h->pair_until && !h->inquiring && !linking && !h->repage_at) start_inquiry(h);
     if (now >= h->pair_until && h->inquiring) {
-        send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
+        if (owns_inquiry(h)) send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
         h->inquiring = 0;
     }
     apply_read_plan(h);
@@ -2663,9 +2668,28 @@ host_t *host_open(hci_t hci, const char *db_path, const host_events *ev)
     return h;
 }
 
-void host_close(host_t *h)
+int host_goodbye(const host_t *h, radio_cmd *cmds)
 {
     radio_goodbye_in in = { 0 };
+    int i;
+
+    in.dead = h->dead;
+    for (i = 0; i < HOST_MAX_PADS; i++) {
+        if (h->links[i].used && h->links[i].connected && !h->links[i].disconnecting)
+            in.handles[in.nhandles++] = h->links[i].handle;
+    }
+    in.inquiring = owns_inquiry(h);
+    in.le_scanning = h->le_scanning;
+    in.le_create_pending = le_create_pending(h);
+    in.ps_saved = h->ps_saved;
+    in.ps_orig_iv = h->ps_orig_iv;
+    in.ps_orig_win = h->ps_orig_win;
+    in.mask_conn = h->mask_set && g_tune.mask_conn;
+    return radio_goodbye(&in, cmds, RADIO_CMD_MAX);
+}
+
+void host_close(host_t *h)
+{
     radio_cmd cmds[RADIO_CMD_MAX];
     int i, n;
     long deadline;
@@ -2674,19 +2698,7 @@ void host_close(host_t *h)
     deadline = now_ms() + 1000;
     h->closing = 1;
     if (h->hci.ops->stop_reads) h->hci.ops->stop_reads(h->hci.ctx);
-    in.dead = h->dead;
-    for (i = 0; i < HOST_MAX_PADS; i++) {
-        if (h->links[i].used && h->links[i].connected && !h->links[i].disconnecting)
-            in.handles[in.nhandles++] = h->links[i].handle;
-    }
-    in.inquiring = h->inquiring;
-    in.le_scanning = h->le_scanning;
-    in.le_create_pending = le_create_pending(h);
-    in.ps_saved = h->ps_saved;
-    in.ps_orig_iv = h->ps_orig_iv;
-    in.ps_orig_win = h->ps_orig_win;
-    in.mask_conn = h->mask_set && g_tune.mask_conn;
-    n = radio_goodbye(&in, cmds, RADIO_CMD_MAX);
+    n = host_goodbye(h, cmds);
     for (i = 0; i < n && now_ms() < deadline; i++) {
         int ok;
 

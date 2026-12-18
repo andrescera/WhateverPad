@@ -2,6 +2,7 @@
 #define WHATEVERPAD_RADIO_H
 
 int may_continue(int stop, int web_stop, int power);
+int inquiry_status_owned(int own_pending, unsigned opcode);
 typedef enum { OPEN_ABORT, OPEN_RETRY, OPEN_PUBLISH, OPEN_RELEASE } open_action;
 open_action opening_result(int running, int opened);
 

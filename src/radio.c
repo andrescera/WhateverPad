@@ -10,6 +10,11 @@ auth_action auth_due(auth_state s, long now)
     return now >= due ? AUTH_SEND : AUTH_WAIT;
 }
 
+int inquiry_status_owned(int own_pending, unsigned opcode)
+{
+    return own_pending && opcode == OP_INQUIRY;
+}
+
 int may_continue(int stop, int web_stop, int power)
 {
     return !stop && !web_stop && power != POWER_GOING_TO_REST && power != POWER_IN_REST;

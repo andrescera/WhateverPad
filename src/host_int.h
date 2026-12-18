@@ -5,6 +5,7 @@
 
 #include "host.h"
 #include "profiles.h"
+#include "radio.h"
 
 #include <stdint.h>
 
@@ -301,7 +302,7 @@ struct host {
     long pair_until;
     long purge_at;                  /* when stale links were last cleared */
     long yield_at;                  /* when events were last left to the system */
-    int inquiring;
+    enum { INQUIRY_IDLE, INQUIRY_PENDING, INQUIRY_ACTIVE, INQUIRY_BUSY } inquiring;
     unsigned char defer_rec[14];    /* a pad found whose extended answer came empty (cut short) */
     long defer_at;                  /* since when it waits for a complete one; 0: none */
     unsigned char last_call[14];    /* the answer the last call was made from */
@@ -353,6 +354,7 @@ extern tune_t g_tune;
 const char *addr_str(const unsigned char *a);
 int  send_cmd(host_t *h, unsigned op, const void *p, int len);
 int  host_running(const host_t *h);
+int  host_goodbye(const host_t *h, radio_cmd *cmds);
 void on_event(host_t *h, const unsigned char *ev, int len);
 void on_acl(host_t *h, const unsigned char *pkt, int len);
 void link_step(host_t *h, link_t *l, long now);
