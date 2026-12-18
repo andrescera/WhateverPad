@@ -262,7 +262,7 @@ static void bt_begin(void)
  * worked is logged. Virtual pads raise them again when they need to. */
 static void bt_try(long now)
 {
-    host_events ev = { on_connect, on_state, on_disconnect, NULL, on_idle, running };
+    host_events ev = { on_connect, on_state, on_disconnect, NULL, on_idle, running, &g_pair_request };
     hci_t hci;
     int attempt = ++g_bt_attempt;
 

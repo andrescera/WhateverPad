@@ -62,7 +62,7 @@ $(BUILD)/test_usb: src/usb_desc.c src/evstream.c tests/test_usb.c | $(BUILD)
 $(BUILD)/test_fuzz: $(CORE) tests/test_fuzz.c | $(BUILD)
 	cc $(HOST_CFLAGS) -o $@ $^
 
-$(BUILD)/test_radio: $(CORE) tests/test_radio.c | $(BUILD)
+$(BUILD)/test_radio: $(CORE) src/evstream.c tests/test_radio.c | $(BUILD)
 	cc $(HOST_CFLAGS) -o $@ $^
 
 # Actual opening callback; unused console entry points are discarded by the linker.

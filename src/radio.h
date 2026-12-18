@@ -10,6 +10,23 @@ typedef enum { DROP_WAIT, DROP_LOCAL, DROP_CONFIRMED } drop_action;
 /* status -1: no terminal event; deadline zero: submission failed. */
 drop_action disconnect_outcome(long now, long deadline, int status);
 
+typedef struct {
+    unsigned char call[14];
+    unsigned long search, link, revision;
+    unsigned handle;
+    long due, expires;
+    int confirmed;
+} fresh_retry;
+
+typedef struct {
+    unsigned long search, last_link, revision;
+    unsigned long prepared; /* retry slot generation, zero before allocation */
+    int running, blocked, occupied, confirming;
+} fresh_context;
+
+typedef enum { FRESH_CANCEL, FRESH_WAIT, FRESH_CONFIRM, FRESH_PAGE } fresh_action;
+fresh_action fresh_retry_action(fresh_retry retry, fresh_context current, long now);
+
 typedef enum { AUTH_WAIT, AUTH_SEND, AUTH_EXPIRED } auth_action;
 typedef struct {
     long connected, retry_at;

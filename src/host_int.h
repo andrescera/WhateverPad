@@ -139,6 +139,7 @@ typedef struct {
     uint16_t ediv;
     uint8_t rand[8], irk[16], has_irk;
     long reconnect_until;            /* session-only, anchored at link retirement */
+    unsigned long classic_revision;   /* in memory only; zero for ID-only records */
 } db_rec;
 
 typedef struct {
@@ -199,6 +200,7 @@ typedef struct {
     int connected;          /* the ACL link is up */
     unsigned handle;
     int pairing;            /* we found it in pairing mode */
+    unsigned long generation, search, notified_revision, retry_revision;
     long t_create, t_conn;
     long last_acl, last_check;
     int check_unanswered, check_failures;
@@ -306,7 +308,9 @@ struct host {
     unsigned char defer_rec[14];    /* a pad found whose extended answer came empty (cut short) */
     long defer_at;                  /* since when it waits for a complete one; 0: none */
     unsigned char last_call[14];    /* the answer the last call was made from */
-    int repage_left, in_repage;     /* extra calls still allowed; the one being made is one of them */
+    int repage_left;
+    unsigned long search, next_link, last_link, next_revision;
+    fresh_retry fresh;               /* separate from page timeout and collision */
     long repage_at;                 /* when the next extra call is due; 0: none */
     int pair_pending_s;             /* «Pair» pressed during a pause for the system: search this long once it ends */
     long pair_wait_until;           /* when that pause ends */
@@ -354,6 +358,8 @@ extern tune_t g_tune;
 const char *addr_str(const unsigned char *a);
 int  send_cmd(host_t *h, unsigned op, const void *p, int len);
 int  host_running(const host_t *h);
+int command_admitted(host_t *h, const link_t *setup, const link_t *page);
+int dialog_reply(const host_t *h, unsigned op, unsigned char *reply);
 typedef enum { DISPATCH_IDLE, DISPATCH_EVENT, DISPATCH_ACL } dispatch_kind;
 int host_dispatch(host_t *h, dispatch_kind kind, const unsigned char *buf, int len);
 int  host_goodbye(const host_t *h, radio_cmd *cmds);
@@ -367,7 +373,11 @@ int  slot_of(host_t *h, const link_t *l);
 link_t *link_by_addr(host_t *h, const unsigned char *a);
 link_t *link_new(host_t *h, const unsigned char *addr);
 void link_free(host_t *h, link_t *l);
-void link_disconnect(host_t *h, link_t *l, const char *why);
+link_t *prepare_pair(host_t *h, const unsigned char *rec);
+link_t *take_repage(host_t *h, long now);
+void fresh_disconnect(host_t *h, link_t *l, long requested);
+const db_rec *classic_key(host_t *h, const link_t *l);
+long link_disconnect(host_t *h, link_t *l, const char *why);
 void link_ready(host_t *h, link_t *l);
 void link_input(host_t *h, link_t *l, const unsigned char *rep, int len);
 int  l2_send(host_t *h, link_t *l, unsigned cid, const unsigned char *d, int len);

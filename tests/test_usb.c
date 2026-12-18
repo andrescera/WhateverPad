@@ -1,5 +1,6 @@
 /* The endpoint picker against the PS5's real descriptor, and event reassembly. */
 #include "../src/evstream.h"
+#include "../src/hci_diag.h"
 #include "../src/usb_desc.h"
 
 #include <stdio.h>
@@ -146,10 +147,52 @@ static void test_evstream(void)
     CHECK(es.len < (int)sizeof es.buf);
 }
 
+static void test_key_diagnostics(void)
+{
+    /* D: synthetic command/event headers, address, marker key and truncations.
+     * Exercise the actual USB diagnostic copy and formatter, not the device. */
+    static const struct {
+        hci_diag_kind kind;
+        unsigned char prefix[15];
+        int start, len;
+    } cases[] = {
+        {HCI_DIAG_COMMAND, {0x0b,4,22,1,2,3,4,5,6}, 9,25},
+        {HCI_DIAG_COMMAND, {0x11,0x0c,23,1}, 10,26},
+        {HCI_DIAG_COMMAND, {0x17,0x20,32}, 3,35},
+        {HCI_DIAG_COMMAND, {0x19,0x20,28}, 15,31},
+        {HCI_DIAG_COMMAND, {0x1a,0x20,18}, 5,21},
+        {HCI_DIAG_COMMAND, {0x27,0x20,39}, 10,42},
+        {HCI_DIAG_EVENT, {0x18,23,1,2,3,4,5,6}, 8,25},
+        {HCI_DIAG_EVENT, {0x15,23,1,1,2,3,4,5,6}, 9,25},
+        {HCI_DIAG_EVENT, {0x3e,34,9,0}, 4,36},
+    };
+    hci_diag_sample sample;
+    char hex[3 * 24 + 1];
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        unsigned char packet[48] = {0}, original[48];
+        memcpy(packet, cases[i].prefix, cases[i].start);
+        memset(packet + cases[i].start, 0xed, cases[i].len - cases[i].start);
+        memcpy(original, packet, sizeof packet);
+        for (int len = cases[i].len; len >= cases[i].start; len--) {
+            hci_diag_capture(&sample, cases[i].kind, packet, len);
+            hci_diag_format(hex, &sample);
+            CHECK(!strstr(hex, "ed "));
+            CHECK(!memcmp(packet, original, sizeof packet));
+            CHECK(strlen(hex) == (size_t)cases[i].start * 3);
+        }
+    }
+    /* D: ordinary command payload must still be diagnosable. */
+    unsigned char ordinary[] = {6,4,3,2,0,0xed};
+    hci_diag_capture(&sample, HCI_DIAG_COMMAND, ordinary, sizeof ordinary);
+    hci_diag_format(hex, &sample);
+    CHECK(!strcmp(hex, "06 04 03 02 00 ed "));
+}
+
 int main(void)
 {
     test_descriptor();
     test_evstream();
+    test_key_diagnostics();
     printf(g_fail ? "%d check(s) failed\n" : "all usb checks passed\n", g_fail);
     return g_fail != 0;
 }

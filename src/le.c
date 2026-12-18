@@ -183,7 +183,7 @@ void le_setup(host_t *h)
         h->le_separate = 1;
         h->le_mtu = le16(h->cc + 6);
         h->lep.credits = h->lep.max = h->cc[8];
-        log_line("le: %d LE buffers of %u bytes", h->lep.max, h->le_mtu);
+        log_line("le: separate buffers available");
     }
     if (!host_running(h)) return;
     hci_sync(h, OP_LE_SET_SCAN_PARAMS, scan, 7);
@@ -340,7 +340,7 @@ void le_on_create_status(host_t *h, int status)
         if (h->links[i].used && h->links[i].le && !h->links[i].connected && h->links[i].le_s.create_out)
             l = &h->links[i];
     if (!l) {
-        if (status) log_line("le: someone else's connection attempt was refused (status %#04x)", status);
+        if (status) log_line("le: someone else's connection attempt was refused");
         return;
     }
     e = &l->le_s;
@@ -359,7 +359,7 @@ void le_on_create_status(host_t *h, int status)
         h->le_rest_until = now_ms() + T_LE_REST;
         log_line("le pad %s: still refused; left alone for %d s", addr_str(l->addr), T_LE_REST / 1000);
     }
-    log_line("pad %s: connection refused (status %#04x)", addr_str(l->addr), status);
+    log_line("pad %s: connection refused", addr_str(l->addr));
     link_free(h, l);
 }
 
@@ -477,7 +477,7 @@ void le_on_meta(host_t *h, const unsigned char *ev, int len)
         if (!l || !l->le || l->connected) break;
         if (ev[1] == 0x02 && l->le_s.retry_at) break;  /* the attempt we cancelled ended */
         if (ev[1] != 0) {
-            log_line("le pad %s: connection failed (status %#04x)", addr_str(l->addr), ev[1]);
+            log_line("le pad %s: connection failed", addr_str(l->addr));
             link_free(h, l);
             break;
         }
@@ -491,7 +491,7 @@ void le_on_meta(host_t *h, const unsigned char *ev, int len)
         l->handle = le16(ev + 2) & 0x0FFF;
         l->t_conn = now_ms();
         l->last_acl = l->t_conn;
-        log_line("le pad %s: connected, handle %#05x", addr_str(l->addr), l->handle);
+        log_line("le pad %s: connected", addr_str(l->addr));
         break;
 
     case 0x02:  /* Advertising Report: one report per event, in practice */
@@ -517,7 +517,7 @@ void le_on_meta(host_t *h, const unsigned char *ev, int len)
             memcpy(l->le_s.dhkey, ev + 2, 32);
             l->le_s.have_dhkey = 1;
         } else {
-            log_line("le pad %s: DHKey failed (status %#04x)", addr_str(l->addr), ev[1]);
+            log_line("le pad %s: DHKey failed", addr_str(l->addr));
             l->le_s.smp = SMP_FAILED;
             link_disconnect(h, l, "pairing failed");
         }
@@ -838,7 +838,7 @@ void le_on_encryption(host_t *h, link_t *l, int status, int on)
         }
         return;
     }
-    log_line("le pad %s: encryption failed (status %#04x)", addr_str(l->addr), status);
+    log_line("le pad %s: encryption failed", addr_str(l->addr));
     if (e->bonded && !l->pairing && (status == 0x06 || status == 0x05)) {
         log_line("le pad %s: it forgot us; pair it again", addr_str(l->addr));
         db_forget(h, link_id_addr(l));

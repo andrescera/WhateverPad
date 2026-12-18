@@ -32,6 +32,23 @@ drop_action disconnect_outcome(long now, long deadline, int status)
     return status == 0 ? DROP_CONFIRMED : DROP_WAIT;
 }
 
+fresh_action fresh_retry_action(fresh_retry r, fresh_context c, long now)
+{
+    if (!c.running || c.blocked || now >= r.expires || r.search != c.search ||
+        !r.revision || r.revision != c.revision) return FRESH_CANCEL;
+    if (c.prepared) {
+        /* The timer was consumed when we allocated the retry slot. */
+        if (c.confirming || r.due || c.prepared != c.last_link) return FRESH_CANCEL;
+    } else {
+        if (!r.due || r.link != c.last_link) return FRESH_CANCEL;
+        /* The pump can dispatch a terminal before the first overdue poll.
+         * Only a terminal observed strictly inside the wait can arm a page. */
+        if (now < r.due) return c.confirming ? FRESH_CONFIRM : FRESH_WAIT;
+        if (c.confirming) return FRESH_CANCEL;
+    }
+    return r.confirmed && !c.occupied ? FRESH_PAGE : FRESH_CANCEL;
+}
+
 long radio_event_deadline(radio_window_kind kind, long started, int attempt)
 {
     switch (kind) {
