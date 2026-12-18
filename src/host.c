@@ -1,4 +1,5 @@
 #include "host_int.h"
+#include "hci_diag.h"
 #include "log.h"
 #include "radio.h"
 #include "util.h"
@@ -109,12 +110,12 @@ static int apply_read_plan(host_t *h)
     return h->hci.ops->set_reads(h->hci.ctx, (int)plan.events, (int)plan.acl, until, reason);
 }
 
-static void log_hex(const char *what, unsigned op, const unsigned char *p, int len)
+static void log_hex(const char *what, unsigned op, const unsigned char *p, int len, int visible)
 {
     char hex[3 * 48 + 1];
     int k;
 
-    for (k = 0; k < len && k < 48; k++) snprintf(hex + 3 * k, 4, "%02x ", p[k]);
+    for (k = 0; k < visible && k < 48; k++) snprintf(hex + 3 * k, 4, "%02x ", p[k]);
     hex[3 * k] = 0;
     if (op) log_line("%s %04x: %s(len %d)", what, op, hex, len);
     else log_line("%s: %s(len %d)", what, hex, len);
@@ -162,13 +163,7 @@ static enum submission submit_cmd(host_t *h, unsigned op, const void *p, int len
         log_line("command %#06x: receive prerequisite not ready", op);
         return NOT_SENT;
     }
-    if (g_tune.trace) {
-        unsigned char c[64];
-        int k = len < (int)sizeof c ? len : (int)sizeof c;
-        memcpy(c, p, (size_t)k);
-        if (op == OP_LINK_KEY_REPLY && k >= 22) memset(c + 6, 0, 16);   /* never a key in the log */
-        log_hex("trace cmd", op, c, len);
-    }
+    if (g_tune.trace) log_hex("trace cmd", op, p, len, hci_diag_params(op, len));
     int admitted = host_running(h) && (!setup_link || !setup_expired(setup_link, now_ms()));
     ok = admitted && h->hci.ops->cmd(h->hci.ctx, op, p, len);
     if (!ok) {
@@ -1651,7 +1646,8 @@ static void trace_linking(host_t *h, const unsigned char *ev, int len)
         if (h->links[i].used && !h->links[i].ready) linking = 1;   /* pairing or reconnecting */
     if (!linking) return;
     budget--;
-    for (k = 0; k < len && k < (ev[0] == 0x18 ? 8 : 12); k++)
+    int visible = hci_diag_event(ev, len);
+    for (k = 0; k < visible && k < 12; k++)
         snprintf(hex + 3 * k, 4, "%02x ", ev[k]);
     log_line("link event: %s(len %d)", hex, len);
 }
@@ -1697,13 +1693,8 @@ void on_event(host_t *h, const unsigned char *ev, int len)
     int i;
 
     if (len < 2) return;
-    if (g_tune.trace && ev[0] != 0x13) {
-        unsigned char c[64];
-        int k = len < (int)sizeof c ? len : (int)sizeof c;
-        memcpy(c, ev, (size_t)k);
-        if (ev[0] == 0x18 && k > 8) memset(c + 8, 0, k < 24 ? k - 8 : 16);
-        log_hex("trace ev", 0, c, len);
-    }
+    if (g_tune.trace && ev[0] != 0x13)
+        log_hex("trace ev", 0, ev, len, hci_diag_event(ev, len));
     if ((ev[0] == 0x02 || ev[0] == 0x22 || ev[0] == 0x2f) && !inquiry_valid(ev, len)) {
         h->bad_inquiry++;
         if (h->bad_inquiry <= 5 || (h->bad_inquiry & (h->bad_inquiry - 1)) == 0)
@@ -2908,7 +2899,7 @@ int host_raw_cmd(host_t *h, unsigned op, const unsigned char *p, int plen, unsig
     enclosing = h->reply_until;
     h->reply_until = deadline > enclosing ? deadline : enclosing;
     h->reply_waits++;
-    log_hex("dialog: command", op, p, plen);
+    log_hex("dialog: command", op, p, plen, hci_diag_params(op, plen));
     h->cc_op = 0;
     if (!send_cmd(h, op, p, plen)) goto failed;
     while (h->cc_op != op && now_ms() < deadline)
@@ -2920,7 +2911,7 @@ int host_raw_cmd(host_t *h, unsigned op, const unsigned char *p, int plen, unsig
     }
     *rlen = h->cc_len - 5;
     memcpy(reply, h->cc + 5, (size_t)*rlen);
-    log_hex("dialog: reply", op, reply, *rlen);
+    log_hex("dialog: reply", op, reply, *rlen, *rlen);
     h->reply_waits--;
     h->reply_until = enclosing;
     apply_read_plan(h);

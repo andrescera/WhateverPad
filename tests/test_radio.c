@@ -2,6 +2,7 @@
 #include "../src/radio.h"
 #include "../src/ps5_power.h"
 #include "../src/host_int.h"
+#include "../src/log.h"
 #include "../src/util.h"
 
 #include <limits.h>
@@ -15,6 +16,33 @@ static int stop_requested(void *ud)
 {
     (void)ud;
     return 0;
+}
+
+static int stop_before_transport(void *ud)
+{
+    int *calls = ud;
+    return ++*calls == 1;
+}
+
+static void test_key_trace(void)
+{
+    /* D: synthetic key notification and LE encryption command. Stop the
+     * raw dialog after logging but before any transport operation. */
+    int calls = 0, len, trace = g_tune.trace;
+    host_t h = { .ev = { .running=stop_before_transport, .ud=&calls } };
+    unsigned char ev[25] = {0x18,23,1,2,3,4,5,6}, params[28] = {2}, reply[16];
+    char out[1024];
+    unsigned long from = log_seq();
+    memset(ev+8, 0xed, 16);
+    memset(params+12, 0xed, 16);
+    h.links[0].used = 1;
+    g_tune.trace = 1;
+    on_event(&h, ev, sizeof ev);
+    CHECK(!host_raw_cmd(&h, 0x2019, params, sizeof params, reply, &len));
+    g_tune.trace = trace;
+    log_since(from, out, sizeof out);
+    CHECK(strstr(out, "18 17 01 02 03 04 05 06 ") && strstr(out, "2019: 02 00 "));
+    CHECK(!strstr(out, "ed "));
 }
 
 static void opening_stop_table(void)
@@ -920,6 +948,7 @@ static void idle_read_cap(void)
 
 int main(void)
 {
+    test_key_trace();
     fresh_key_retry();
     opening_stop_table();
     inquiry_ownership_table();

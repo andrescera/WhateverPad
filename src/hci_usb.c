@@ -1,4 +1,5 @@
 #include "evstream.h"
+#include "hci_diag.h"
 #include "hci_usb.h"
 #include "log.h"
 #include "radio.h"
@@ -85,12 +86,9 @@ typedef struct {
     int dd_ok;
     unsigned reads_done, reads_empty, status_hist[48];
     unsigned events_seen, acl_seen;
-    unsigned char sample[12][24];
-    int sample_len[12], n_sample;
-    unsigned char last_cmd[40];
-    int last_cmd_len;
+    hci_diag_sample sample[12], last_cmd;
+    int n_sample;
     int first_idx, first_len, first_frames;     /* the first read to finish */
-    unsigned char first_bytes[16];
 } usb_ctx;
 
 static usb_ctx g_ctx;
@@ -183,11 +181,8 @@ static void event_done(void *ctx, const uint8_t *ev, int len)
     usb_ctx *c = ctx;
 
     c->events_seen++;
-    if (c->n_sample < 12) {
-        int k = len < 24 ? len : 24;
-        memcpy(c->sample[c->n_sample], ev, (size_t)k);
-        c->sample_len[c->n_sample++] = k;
-    }
+    if (c->n_sample < 12)
+        hci_diag_capture(&c->sample[c->n_sample++], HCI_DIAG_EVENT, ev, len);
     ring_put(&c->events, ev, len);
 }
 
@@ -236,7 +231,6 @@ static int reap(usb_ctx *c)
             c->first_idx = done.ep_index;
             c->first_len = n;
             c->first_frames = c->ep[done.ep_index].aFrames;
-            memcpy(c->first_bytes, c->buf[done.ep_index], n < 16 ? (size_t)n : 16);
         }
         c->reads_done++;
         {
@@ -356,8 +350,7 @@ static int op_cmd(void *ctx, unsigned opcode, const void *params, int plen)
     put16(pkt, opcode);
     pkt[2] = (unsigned char)plen;
     if (plen) memcpy(pkt + 3, params, (size_t)plen);
-    c->last_cmd_len = 3 + plen < (int)sizeof c->last_cmd ? 3 + plen : (int)sizeof c->last_cmd;
-    memcpy(c->last_cmd, pkt, (size_t)c->last_cmd_len);
+    hci_diag_capture(&c->last_cmd, HCI_DIAG_COMMAND, pkt, 3 + plen);
 
     memset(&req, 0, sizeof req);
     req.ucr_data = pkt;
@@ -552,22 +545,23 @@ static void op_diag(void *ctx)
     log_line("diag: %u reads finished (%u empty or failed); %u events and %u ACL packets seen",
              c->reads_done, c->reads_empty, c->events_seen, c->acl_seen);
     if (c->reads_done) {
-        for (k = 0; k < c->first_len && k < 16; k++) snprintf(hex + 3 * k, 4, "%02x ", c->first_bytes[k]);
-        if (c->first_len <= 0) hex[0] = '\0';
+        /* An unframed read can start in the middle of key material. */
         log_line("diag: the first read to finish was transfer %d (%s), %d bytes in %d frame(s): %s",
                  c->first_idx, c->first_idx < N_EVENT_RD ? "events" : "ACL in",
-                 c->first_len, c->first_frames, hex);
+                 c->first_len, c->first_frames, "[omitted]");
         log_line("diag: using interface %d: events %#x, ACL in %#x, ACL out %#x (%d HCI function(s) in the chip)",
                  c->iface, c->ep_events, c->ep_acl_in, c->ep_acl_out, c->n_functions);
     }
     for (i = 0; i < 48; i++)
         if (c->status_hist[i]) log_line("diag: %u reads ended with USB status %u", c->status_hist[i], i);
     for (j = 0; j < c->n_sample; j++) {
-        for (k = 0; k < c->sample_len[j]; k++) snprintf(hex + 3 * k, 4, "%02x ", c->sample[j][k]);
+        hci_diag_format(hex, &c->sample[j]);
         log_line("diag: event %d: %s", j + 1, hex);
     }
-    for (k = 0; k < c->last_cmd_len && k < 24; k++) snprintf(hex + 3 * k, 4, "%02x ", c->last_cmd[k]);
-    if (c->last_cmd_len) log_line("diag: last command sent: %s", hex);
+    if (c->last_cmd.len) {
+        hci_diag_format(hex, &c->last_cmd);
+        log_line("diag: last command sent: %s", hex);
+    }
 
     /* Read-only questions about the device: what it calls itself, its whole
      * configuration (every interface and endpoint), and which kernel driver
