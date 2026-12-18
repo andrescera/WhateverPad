@@ -1,6 +1,22 @@
 #ifndef WHATEVERPAD_RADIO_H
 #define WHATEVERPAD_RADIO_H
 
+int may_continue(int stop, int web_stop, int power);
+int inquiry_status_owned(int own_pending, unsigned opcode);
+typedef enum { OPEN_ABORT, OPEN_RETRY, OPEN_PUBLISH, OPEN_RELEASE } open_action;
+open_action opening_result(int running, int opened);
+
+typedef enum { DROP_WAIT, DROP_LOCAL, DROP_CONFIRMED } drop_action;
+/* status -1: no terminal event; deadline zero: submission failed. */
+drop_action disconnect_outcome(long now, long deadline, int status);
+
+typedef enum { AUTH_WAIT, AUTH_SEND, AUTH_EXPIRED } auth_action;
+typedef struct {
+    long connected, retry_at;
+    int ready, pairing, sent;
+} auth_state;
+auth_action auth_due(auth_state state, long now);
+
 typedef enum { RADIO_NOTHING, RADIO_OPEN, RADIO_CLOSE } radio_action;
 #define RADIO_LINGER_MS 30000L
 
@@ -54,6 +70,11 @@ radio_read_action radio_read_next(int wanted, int busy, int cancelling);
 
 #define RADIO_LINK_SILENT_MS 20000L
 #define RADIO_LINK_CHECK_TRIES 3
+typedef struct {
+    long last_check;
+    int failures;
+} check_state;
+check_state check_admission(check_state previous, long now, int sent);
 typedef enum { RADIO_LINK_NOTHING, RADIO_LINK_CHECK, RADIO_LINK_GIVE_UP } radio_link_action;
 
 radio_link_action radio_link_check(long now, long last_acl, long last_check, int unanswered);

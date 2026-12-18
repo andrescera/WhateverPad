@@ -214,6 +214,26 @@ static void on_disconnect(void *ud, int slot)
 /* ---- Bluetooth, one try at a time ------------------------------------------ */
 
 static void check_flags(long now);
+static int g_rest;
+
+static int running(void *ud)
+{
+    static long last_power;
+    long now = now_ms();
+    int power = POWER_UNKNOWN;
+
+    (void)ud;
+    check_flags(now);
+    if (!g_stop && !g_web_stop && now - last_power >= 200) {
+        last_power = now;
+        power = power_state();
+    }
+    if (may_continue(g_stop, g_web_stop, power)) return 1;
+    if (power == POWER_GOING_TO_REST || power == POWER_IN_REST) g_rest = 1;
+    g_stop = 1;
+    arm_stop_watchdog();
+    return 0;
+}
 
 /* The host calls this whenever it waits for the chip, so the menu answers
  * even while a Bluetooth try is in progress (it used to freeze for ~5 s each
@@ -242,7 +262,7 @@ static void bt_begin(void)
  * worked is logged. Virtual pads raise them again when they need to. */
 static void bt_try(long now)
 {
-    host_events ev = { on_connect, on_state, on_disconnect, NULL, on_idle };
+    host_events ev = { on_connect, on_state, on_disconnect, NULL, on_idle, running };
     hci_t hci;
     int attempt = ++g_bt_attempt;
 
@@ -250,9 +270,16 @@ static void bt_try(long now)
         log_line("Bluetooth silent with raised credentials; trying with the original ones");
         if (vpad_creds_restore()) g_bt_plain_creds = 1;
     }
-    if (hci_usb_open(&hci)) {
-        g_host = host_open(hci, DB_PATH, &ev);
-        if (g_host) {
+    if (running(NULL) && hci_usb_open(&hci)) {
+        host_t *opened = host_open(hci, DB_PATH, &ev);
+        switch (opening_result(running(NULL), opened != NULL)) {
+        case OPEN_RELEASE:
+            host_close(opened);
+            return;
+        case OPEN_ABORT: return;
+        case OPEN_RETRY: break;
+        case OPEN_PUBLISH:
+            g_host = opened;
             g_bt_state = WEB_BT_OK;
             g_last_busy = now_ms();
             log_line("Bluetooth ready after %d tr%s%s", attempt, attempt == 1 ? "y" : "ies",
@@ -266,8 +293,8 @@ static void bt_try(long now)
                 notify(TR("WhateverPad PS5: Bluetooth listo. Empareja los mandos desde el menu", "WhateverPad PS5: Bluetooth ready. Pair the controllers from the menu"));
             return;
         }
-        hci.ops->close(hci.ctx);
     }
+    if (!running(NULL)) return;
     log_line("Bluetooth not ready (try %d of %d)", attempt, OPEN_TRIES);
     if (attempt >= OPEN_TRIES) {
         g_bt_state = WEB_BT_FAILED;
@@ -318,7 +345,7 @@ int main(void)
     web_cfg wc;
     char ip[16], url[64];
     const char *why = "stop requested";
-    long last_power = 0, last_net = 0, t0;
+    long last_net = 0, t0;
 
     mkdir(STATE_DIR, 0755);
     log_open(LOG_PATH);
@@ -403,8 +430,10 @@ int main(void)
 
         if (g_host) host_poll(g_host, 4);
         else usleep(4000);
+        if (!running(NULL)) break;
         now = now_ms();
         web_poll(g_web);
+        if (!running(NULL)) break;
         if (g_vpad_ok) vpad_poll(now);
 
         /* The page follows the network, as Payload Manager's does: every 5 s the
@@ -432,22 +461,11 @@ int main(void)
             }
         }
 
-        /* Rest mode on its way: leave cleanly before it, not after. */
-        if (now - last_power >= 200) {
-            int ps = power_state();
-            last_power = now;
-            if (ps == POWER_GOING_TO_REST || ps == POWER_IN_REST) {
-                why = "rest mode";
-                notify(TR("WhateverPad PS5: parado por el modo reposo.\nLanzalo de nuevo al despertar", "WhateverPad PS5: stopped by rest mode.\nRun it again after waking up"));
-                break;
-            }
-        }
-
-        check_flags(now);
-        if (g_stop || g_web_stop) break;
+        if (!running(NULL)) break;
 
         /* Bluetooth opens only for a Pair request and closes when unused. */
         if (g_bt_state == WEB_BT_TRYING && now >= g_bt_next) bt_try(now);
+        if (!running(NULL)) break;
         if (g_host && host_transport_lost(g_host)) bt_lost("sin respuesta del chip");
         {
             radio_input in = {
@@ -481,15 +499,18 @@ int main(void)
             }
         }
         if (g_pair_request && g_host) {
+            if (!running(NULL) || !host_pair(g_host, PAIR_SECONDS)) break;
             g_pair_request = 0;
-            host_pair(g_host, PAIR_SECONDS);
             log_line("web: pairing started");
             notify(TR("WhateverPad PS5: emparejando %d s. Pon el mando en modo emparejamiento", "WhateverPad PS5: pairing for %d s. Put the controller in pairing mode"), PAIR_SECONDS);
         }
         if (g_host) g_saved_pads = host_paired_count(g_host);
     }
     arm_stop_watchdog();
-    if (g_web_stop) why = "stop from the menu";
+    if (g_rest) {
+        why = "rest mode";
+        notify(TR("WhateverPad PS5: parado por el modo reposo.\nLanzalo de nuevo al despertar", "WhateverPad PS5: stopped by rest mode.\nRun it again after waking up"));
+    } else if (g_web_stop) why = "stop from the menu";
     else if (g_stop && strcmp(why, "stop requested") == 0) why = "stop requested (flag or signal)";
 
     log_line("stopping: %s", why);

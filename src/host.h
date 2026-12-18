@@ -33,10 +33,12 @@ typedef struct {
      * menu keeps serving. Must be quick and must not call into the host.
      * NULL: nothing to do. */
     void (*idle)(void *ud);
+    /* Non-reentrant, sticky cancellation check; unlike idle, never serves web. */
+    int (*running)(void *ud);
 } host_events;
 
 /* Prepares the controller and loads the paired pads from db_path. Returns
- * NULL if the controller does not answer. */
+ * NULL on failure. Takes ownership of hci even on failure. */
 host_t *host_open(hci_t hci, const char *db_path, const host_events *ev);
 void    host_close(host_t *h);
 

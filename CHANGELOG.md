@@ -15,6 +15,18 @@ the start-up notification, on the web page, and in the binary
 - README en inglés y en español (`README.md` y `README.es.md`), cada uno con un enlace al otro.
 - Se eliminan la guía de trabajo con una IA y las README de los demás idiomas.
 
+## 0.9.9-beta (18 December 2026 / 18 diciembre 2026)
+
+- Stop during Bluetooth opening cancels the remaining setup and the pending Pair request.
+- If the final disconnect event never arrives, WhateverPad removes the link locally after two seconds.
+- A failed attempt to send a silent-link check lets other links take their turn. After three consecutive send failures, WhateverPad stops checking that link and removes it locally.
+- Authentication errors no longer restart the 30-second connection setup timeout.
+
+- Al pulsar Parar mientras se abre Bluetooth, se cancelan el resto de la configuración y la solicitud de emparejamiento pendiente.
+- Si no llega el evento final de desconexión, WhateverPad elimina el enlace localmente al cabo de dos segundos.
+- Si falla el envío de una comprobación de un enlace sin actividad, los demás enlaces tienen su turno. Tras tres fallos de envío consecutivos, WhateverPad deja de comprobar ese enlace y lo elimina localmente.
+- Los errores de autenticación ya no reinician el plazo de 30 segundos para establecer la conexión.
+
 ## 0.9.8-beta (7 November 2026 / 7 noviembre 2026)
 
 - Requests zero event reads while a connected controller is only sending input; one shared ACL IN read remains for that input.

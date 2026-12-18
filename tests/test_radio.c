@@ -1,5 +1,6 @@
 /* Goodbye commands from the console's handle and page-scan activity values. */
 #include "../src/radio.h"
+#include "../src/ps5_power.h"
 #include "../src/host_int.h"
 #include "../src/util.h"
 
@@ -9,6 +10,273 @@
 
 static int g_fail, g_checks;
 #define CHECK(c) do { g_checks++; if (!(c)) { printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); g_fail++; } } while (0)
+
+static int stop_requested(void *ud)
+{
+    (void)ud;
+    return 0;
+}
+
+static void opening_stop_table(void)
+{
+    host_t h = { .ev.running = stop_requested };
+    unsigned char reply[16];
+    int len = 1;
+    /* D: Stop at wait, retry, optional setup, publication or Pair. */
+    puts("C03: opening cancellation");
+    CHECK(may_continue(0, 0, POWER_UNKNOWN));
+    CHECK(may_continue(0, 0, POWER_WORKING));
+    CHECK(!may_continue(1, 0, POWER_WORKING));
+    CHECK(!may_continue(0, 1, POWER_UNKNOWN));
+    CHECK(!may_continue(0, 0, POWER_GOING_TO_REST));
+    CHECK(!may_continue(0, 0, POWER_IN_REST));
+    /* D: no transport installed: cancellation must precede any use. */
+    h.cc_op = OP_READ_BUFFER_SIZE;
+    host_poll(&h, 0);
+    CHECK(!hci_sync(&h, OP_READ_BUFFER_SIZE, NULL, 0));
+    CHECK(!send_cmd(&h, OP_INQUIRY_CANCEL, NULL, 0));
+    CHECK(!host_raw_cmd(&h, OP_READ_BUFFER_SIZE, NULL, 0, reply, &len) && len == 0);
+    le_setup(&h);
+    CHECK(!h.le_pk_pending && !h.reply_waits);
+    CHECK(!host_pair(&h, 60) && !h.pair_until);
+    CHECK(opening_result(host_running(&h), 1) == OPEN_RELEASE);
+    CHECK(opening_result(host_running(&h), 0) == OPEN_ABORT);
+    CHECK(opening_result(1, 0) == OPEN_RETRY);
+    CHECK(opening_result(1, 1) == OPEN_PUBLISH);
+}
+
+static void inquiry_ownership_table(void)
+{
+    /* D: foreign status admitted during setup, Stop at ordinary send.
+     * Also cover late release after opening and a submitted own search. */
+    const unsigned char busy[] = { 0x0f, 4, 0x0c, 1, 1, 4 };
+    const unsigned char ok[] = { 0x0f, 4, 0, 1, 1, 4 };
+    const unsigned char rejected[] = { 0x0f, 4, 1, 1, 1, 4 };
+    const unsigned char done[] = { 1, 1, 0 };
+    const unsigned char complete[] = { 0x0e, 4, 1, 1, 4, 0 };
+    radio_cmd cmds[RADIO_CMD_MAX];
+    host_t h = { .opening = 1, .ev.running = stop_requested };
+    int n;
+
+    CHECK(!inquiry_status_owned(0, OP_INQUIRY));
+    CHECK(inquiry_status_owned(1, OP_INQUIRY));
+    CHECK(!inquiry_status_owned(1, OP_INQUIRY_CANCEL));
+    on_event(&h, busy, sizeof busy);
+    n = host_goodbye(&h, cmds);
+    printf("C03: interrupted opening goodbyes=%d first=%#06x\n", n, n ? cmds[0].op : 0);
+    CHECK(n == 0 && !h.inquiring);
+    on_event(&h, complete, sizeof complete);
+    CHECK(!h.cc_op && !h.inquiring);
+    h.opening = 0;
+    on_event(&h, busy, sizeof busy);
+    CHECK(host_goodbye(&h, cmds) == 0);
+    h.inquiring = INQUIRY_PENDING;
+    CHECK(host_goodbye(&h, cmds) == 1 && cmds[0].op == OP_INQUIRY_CANCEL);
+    on_event(&h, ok, sizeof ok);
+    on_event(&h, rejected, sizeof rejected);
+    CHECK(h.inquiring == INQUIRY_ACTIVE);
+    CHECK(host_goodbye(&h, cmds) == 1 && cmds[0].op == OP_INQUIRY_CANCEL);
+    on_event(&h, done, sizeof done);
+    on_event(&h, busy, sizeof busy);
+    CHECK(host_goodbye(&h, cmds) == 0);
+    h.inquiring = INQUIRY_PENDING;
+    on_event(&h, busy, sizeof busy);
+    CHECK(h.inquiring == INQUIRY_BUSY && host_goodbye(&h, cmds) == 0);
+}
+
+static long tick;
+static long test_time(void) { return tick; }
+
+typedef struct {
+    int request_stop, stopped, calls;
+} idle_cutover;
+
+static void opening_idle(void *ud)
+{
+    idle_cutover *cut = ud;
+    cut->calls++;
+    cut->stopped = cut->request_stop;
+}
+
+static int opening_running(void *ud)
+{
+    idle_cutover *cut = ud;
+    return !cut->stopped;
+}
+
+static void stop_during_first_wait(void)
+{
+    /* D: TRYING, first Read Buffer Size wait, successful reply queued
+     * before idle. No transport: exercise the pump's actual dispatch steps. */
+    const unsigned char success[] = { 0x0e, 11, 1, 5, 0x10, 0, 64, 0, 0, 4, 0, 0, 0 };
+    const unsigned char acl[] = { 2, 0x20, 4, 0, 0, 0, 0, 0 };
+    ph_clock_hook = test_time;
+    tick = 1000;
+    for (int stop = 0; stop <= 1; stop++) {
+        idle_cutover cut = { .request_stop = stop };
+        host_t h = { .opening = 1, .reply_waits = 1, .reply_until = 2000,
+                     .ev = { .ud = &cut, .idle = opening_idle, .running = opening_running } };
+        CHECK(host_running(&h));
+        int proceed = host_dispatch(&h, DISPATCH_IDLE, NULL, 0);
+        CHECK(cut.calls == 1 && proceed == !stop);
+        /* Offer the queued packet even across a veto to check the second
+         * admission boundary independently of the first. */
+        int dispatched = host_dispatch(&h, DISPATCH_EVENT, success, sizeof success);
+        CHECK(dispatched == !stop);
+        open_action action = opening_result(host_running(&h), 1);
+        if (stop) {
+            CHECK(!h.cc_op && !h.cc_len);
+            CHECK(!host_dispatch(&h, DISPATCH_ACL, acl, sizeof acl));
+            CHECK(!send_cmd(&h, OP_SET_EVENT_MASK, NULL, 0));
+            CHECK(!host_pair(&h, 60) && !h.pair_until && !h.pair_pending_s);
+            CHECK(action == OPEN_RELEASE);
+            /* Once the partial host is released, the caller gets NULL. */
+            CHECK(opening_result(host_running(&h), 0) == OPEN_ABORT);
+        } else {
+            CHECK(h.cc_op == OP_READ_BUFFER_SIZE && h.cc_len == 13 && h.cc[5] == 0);
+            CHECK(host_running(&h) && action == OPEN_PUBLISH);
+            /* D: admit Pair during an empty yield, without starting I/O. */
+            h.opening = h.reply_waits = 0;
+            h.reply_until = 0;
+            h.yield_at = tick;
+            CHECK(host_pair(&h, 60) && h.pair_pending_s == 60);
+        }
+        printf("C03: first wait stop=%d dispatch=%d release=%d\n",
+               stop, dispatched, action == OPEN_RELEASE);
+    }
+    ph_clock_hook = NULL;
+}
+
+static void removed(void *ud, int slot)
+{
+    CHECK(slot == 0);
+    (*(int *)ud)++;
+}
+
+static void disconnect_table(void)
+{
+    /* D: request at 1000, traffic at 2999, lost or late terminal. */
+    const unsigned char acl[] = { 2, 0x20, 4, 0, 0, 0, 0, 0 };
+    const unsigned char complete[] = { 5, 4, 0, 2, 0, 0x13 };
+    int count = 0;
+    host_t h = { .ev = { .running = stop_requested, .on_disconnect = removed, .ud = &count } };
+    link_t *l = h.links;
+    long end = radio_event_deadline(RADIO_WINDOW_DISCONNECT, 1000, 0);
+    puts("C04: disconnect retirement");
+    CHECK(disconnect_outcome(2999, end, -1) == DROP_WAIT);
+    CHECK(disconnect_outcome(2999, end, 0) == DROP_CONFIRMED);
+    CHECK(disconnect_outcome(2999, end, 1) == DROP_LOCAL);
+    CHECK(disconnect_outcome(3000, end, -1) == DROP_LOCAL);
+    CHECK(disconnect_outcome(3000, end, 0) == DROP_LOCAL);
+    CHECK(disconnect_outcome(1000, 0, -1) == DROP_LOCAL);
+    ph_clock_hook = test_time;
+    tick = 2999;
+    *l = (link_t){ .used=1, .connected=1, .announced=1, .handle=2,
+                   .disconnecting=1, .disconnect_until=end };
+    h.repage_at = 4000;
+    on_acl(&h, acl, sizeof acl);
+    link_step(&h, l, tick);
+    CHECK(l->used && !count);
+    link_step(&h, l, ++tick);
+    CHECK(!l->used && count == 1 && !h.repage_at);
+    on_event(&h, complete, sizeof complete);
+    CHECK(!l->used && count == 1);
+    *l = (link_t){ .used=1, .connected=1, .le=1, .announced=1, .handle=2 };
+    link_disconnect(&h, l, "unsent");
+    link_step(&h, l, tick);
+    CHECK(!l->used && count == 2);
+    /* D: confirmed before expiry preserves the scheduled retry. */
+    tick = 2999;
+    *l = (link_t){ .used=1, .connected=1, .handle=2, .disconnecting=1, .disconnect_until=end };
+    h.repage_at = 4000;
+    on_event(&h, complete, sizeof complete);
+    CHECK(!l->used && h.repage_at == 4000);
+    ph_clock_hook = NULL;
+}
+
+static void check_failure_table(void)
+{
+    /* D: two silent slots, local submission refused; no chip or sent miss. */
+    host_t h = { .ev.running = stop_requested };
+    link_t *l = h.links;
+    const unsigned char acl[] = { 2, 0x20, 4, 0, 0, 0, 0, 0 };
+    check_state sent = check_admission((check_state){20000, 1}, 40000, 1);
+    puts("C05: failed checks yield");
+    *l = (link_t){ .used=1, .connected=1, .handle=2 };
+    l[1] = (link_t){ .used=1, .connected=1, .handle=3 };
+    check_link(&h, l, 20000);
+    CHECK(!h.check_out && l->check_failures == 1 && !l->check_unanswered);
+    CHECK(radio_link_check(20004, 0, l->last_check, 0) == RADIO_LINK_NOTHING);
+    CHECK(radio_link_check(20004, 0, l[1].last_check, 0) == RADIO_LINK_CHECK);
+    check_link(&h, l, 40000);
+    CHECK(l->used && l->check_failures == 2 && !l->check_unanswered);
+    check_link(&h, l, 60000);
+    CHECK(!l->used && !h.check_out && l[1].used);
+    CHECK(!sent.failures && sent.last_check == 40000);
+    CHECK(radio_link_check(60000, 0, sent.last_check, 1) == RADIO_LINK_CHECK);
+    *l = (link_t){ .used=1, .connected=1, .handle=2, .check_failures=2 };
+    on_acl(&h, acl, 5);
+    CHECK(l->check_failures == 2);
+    on_acl(&h, acl, sizeof acl);
+    CHECK(!l->check_failures);
+}
+
+static void setup_deadline_table(void)
+{
+    /* S: reconstructed R2 link at 865818, request at 866620.
+     * D: rejection at that instant, a second link, all boundary cases. */
+    const unsigned char status[] = { 0x0f, 4, 0x0c, 1, 0x11, 4 };
+    host_t h = { .ev.running = stop_requested };
+    link_t *l = h.links;
+    auth_state s = { .connected = 1000 };
+    puts("C06: immutable setup deadline");
+    ph_clock_hook = test_time;
+    tick = 866620;
+    *l = (link_t){ .used=1, .connected=1, .auth_sent=1, .t_conn=865818 };
+    l[1] = (link_t){ .used=1, .connected=1, .auth_sent=1, .t_conn=865000 };
+    on_event(&h, status, sizeof status);
+    CHECK(l->auth_sent && l->t_conn + T_SETUP_TIMEOUT == 895818);
+    CHECK(l[1].auth_sent && l[1].t_conn == 865000);
+    CHECK(auth_due(s, 1799) == AUTH_WAIT);
+    CHECK(auth_due(s, 1800) == AUTH_SEND);
+    s.pairing = 1;
+    CHECK(auth_due(s, 1000) == AUTH_SEND);
+    s.sent = 1;
+    CHECK(auth_due(s, 30999) == AUTH_WAIT);
+    CHECK(auth_due(s, 31000) == AUTH_EXPIRED);
+    s.ready = 1;
+    CHECK(auth_due(s, 31001) == AUTH_WAIT);
+    *l = (link_t){ .used=1, .connected=1, .t_conn=1000, .pairing=1 };
+    tick = 30999;
+    link_step(&h, l, tick);
+    CHECK(l->auth_retry_at == 31799);
+    l->ssp_stage = 1;
+    link_step(&h, l, ++tick);
+    CHECK(l->disconnecting && l->ssp_stage == 1 && !l->auth_sent);
+    *l = (link_t){ .used=1, .connected=1, .t_conn=1000 };
+    tick = 1800;
+    link_step(&h, l, tick);
+    CHECK(l->auth_retry_at == 2600);
+    tick = 2599;
+    link_step(&h, l, tick);
+    CHECK(l->auth_retry_at == 2600);
+    link_step(&h, l, ++tick);
+    CHECK(l->auth_retry_at < 0);
+    /* D: queued success exactly at expiry cannot advance setup, but
+     * ready-link reauthentication is independent of the setup timer. */
+    const unsigned char success[] = { 6, 3, 0, 2, 0 };
+    l->handle = 2;
+    tick = 31000;
+    on_event(&h, success, sizeof success);
+    CHECK(!l->auth_ok);
+    l->ready = 1;
+    on_event(&h, success, sizeof success);
+    CHECK(l->auth_ok);
+    *l = (link_t){ .used=1, .connected=1, .le=1, .t_conn=1000 };
+    link_step(&h, l, tick);
+    CHECK(l->disconnecting);
+    ph_clock_hook = NULL;
+}
 
 static void lifecycle_table(void)
 {
@@ -455,6 +723,12 @@ static void idle_read_cap(void)
 
 int main(void)
 {
+    opening_stop_table();
+    inquiry_ownership_table();
+    stop_during_first_wait();
+    disconnect_table();
+    check_failure_table();
+    setup_deadline_table();
     lifecycle_table();
     link_check_table();
     rssi_reply_table();

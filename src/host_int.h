@@ -5,6 +5,7 @@
 
 #include "host.h"
 #include "profiles.h"
+#include "radio.h"
 
 #include <stdint.h>
 
@@ -200,10 +201,11 @@ typedef struct {
     int pairing;            /* we found it in pairing mode */
     long t_create, t_conn;
     long last_acl, last_check;
-    int check_unanswered;
+    int check_unanswered, check_failures;
     long security_until, result_until, disconnect_until;
 
     int auth_sent, auth_ok, enc_sent, enc_on;
+    long auth_retry_at;  /* 0 first attempt, positive retry time, -1 exhausted */
     int ssp_stage;                  /* pairing steps we answered: 1 key refused, 2 capabilities given, 3 confirmed */
     long t_ssp;                     /* when the last one was answered */
     long t_auth_ok, t_secure;
@@ -300,7 +302,7 @@ struct host {
     long pair_until;
     long purge_at;                  /* when stale links were last cleared */
     long yield_at;                  /* when events were last left to the system */
-    int inquiring;
+    enum { INQUIRY_IDLE, INQUIRY_PENDING, INQUIRY_ACTIVE, INQUIRY_BUSY } inquiring;
     unsigned char defer_rec[14];    /* a pad found whose extended answer came empty (cut short) */
     long defer_at;                  /* since when it waits for a complete one; 0: none */
     unsigned char last_call[14];    /* the answer the last call was made from */
@@ -351,6 +353,15 @@ extern tune_t g_tune;
 
 const char *addr_str(const unsigned char *a);
 int  send_cmd(host_t *h, unsigned op, const void *p, int len);
+int  host_running(const host_t *h);
+typedef enum { DISPATCH_IDLE, DISPATCH_EVENT, DISPATCH_ACL } dispatch_kind;
+int host_dispatch(host_t *h, dispatch_kind kind, const unsigned char *buf, int len);
+int  host_goodbye(const host_t *h, radio_cmd *cmds);
+void on_event(host_t *h, const unsigned char *ev, int len);
+void on_acl(host_t *h, const unsigned char *pkt, int len);
+void link_step(host_t *h, link_t *l, long now);
+int setup_expired(const link_t *l, long now);
+void check_link(host_t *h, link_t *l, long now);
 int  hci_sync(host_t *h, unsigned op, const void *p, int plen);
 int  slot_of(host_t *h, const link_t *l);
 link_t *link_by_addr(host_t *h, const unsigned char *a);

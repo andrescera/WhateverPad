@@ -1,4 +1,36 @@
 #include "radio.h"
+#include "ps5_power.h"
+#include "host_int.h"
+
+auth_action auth_due(auth_state s, long now)
+{
+    if (!s.ready && now >= s.connected + T_SETUP_TIMEOUT) return AUTH_EXPIRED;
+    if (s.sent || s.retry_at < 0) return AUTH_WAIT;
+    long due = s.retry_at ? s.retry_at : s.connected + (s.pairing ? 0 : T_SELF_AUTH);
+    return now >= due ? AUTH_SEND : AUTH_WAIT;
+}
+
+int inquiry_status_owned(int own_pending, unsigned opcode)
+{
+    return own_pending && opcode == OP_INQUIRY;
+}
+
+int may_continue(int stop, int web_stop, int power)
+{
+    return !stop && !web_stop && power != POWER_GOING_TO_REST && power != POWER_IN_REST;
+}
+
+open_action opening_result(int running, int opened)
+{
+    if (!running) return opened ? OPEN_RELEASE : OPEN_ABORT;
+    return opened ? OPEN_PUBLISH : OPEN_RETRY;
+}
+
+drop_action disconnect_outcome(long now, long deadline, int status)
+{
+    if (!deadline || now >= deadline || status > 0) return DROP_LOCAL;
+    return status == 0 ? DROP_CONFIRMED : DROP_WAIT;
+}
 
 long radio_event_deadline(radio_window_kind kind, long started, int attempt)
 {
@@ -49,6 +81,13 @@ radio_action radio_decide(radio_input in)
     if (!in.open) return in.pair_requested && in.vpad_ok ? RADIO_OPEN : RADIO_NOTHING;
     if (in.busy || in.pair_requested) return RADIO_NOTHING;
     return in.now - in.last_busy >= RADIO_LINGER_MS ? RADIO_CLOSE : RADIO_NOTHING;
+}
+
+check_state check_admission(check_state previous, long now, int sent)
+{
+    previous.last_check = now;
+    previous.failures = sent ? 0 : previous.failures + 1;
+    return previous;
 }
 
 radio_link_action radio_link_check(long now, long last_acl, long last_check, int unanswered)
