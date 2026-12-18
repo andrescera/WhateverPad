@@ -62,6 +62,11 @@ radio_read_action radio_read_next(int wanted, int busy, int cancelling);
 
 #define RADIO_LINK_SILENT_MS 20000L
 #define RADIO_LINK_CHECK_TRIES 3
+typedef struct {
+    long last_check;
+    int failures;
+} check_state;
+check_state check_admission(check_state previous, long now, int sent);
 typedef enum { RADIO_LINK_NOTHING, RADIO_LINK_CHECK, RADIO_LINK_GIVE_UP } radio_link_action;
 
 radio_link_action radio_link_check(long now, long last_acl, long last_check, int unanswered);

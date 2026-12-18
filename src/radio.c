@@ -69,6 +69,13 @@ radio_action radio_decide(radio_input in)
     return in.now - in.last_busy >= RADIO_LINGER_MS ? RADIO_CLOSE : RADIO_NOTHING;
 }
 
+check_state check_admission(check_state previous, long now, int sent)
+{
+    previous.last_check = now;
+    previous.failures = sent ? 0 : previous.failures + 1;
+    return previous;
+}
+
 radio_link_action radio_link_check(long now, long last_acl, long last_check, int unanswered)
 {
     if (now - last_acl < RADIO_LINK_SILENT_MS || now - last_check < RADIO_LINK_SILENT_MS)

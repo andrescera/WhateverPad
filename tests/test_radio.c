@@ -95,6 +95,33 @@ static void disconnect_table(void)
     ph_clock_hook = NULL;
 }
 
+static void check_failure_table(void)
+{
+    /* D: two silent slots, local submission refused; no chip or sent miss. */
+    host_t h = { .ev.running = stop_requested };
+    link_t *l = h.links;
+    const unsigned char acl[] = { 2, 0x20, 4, 0, 0, 0, 0, 0 };
+    check_state sent = check_admission((check_state){20000, 1}, 40000, 1);
+    puts("C05: failed checks yield");
+    *l = (link_t){ .used=1, .connected=1, .handle=2 };
+    l[1] = (link_t){ .used=1, .connected=1, .handle=3 };
+    check_link(&h, l, 20000);
+    CHECK(!h.check_out && l->check_failures == 1 && !l->check_unanswered);
+    CHECK(radio_link_check(20004, 0, l->last_check, 0) == RADIO_LINK_NOTHING);
+    CHECK(radio_link_check(20004, 0, l[1].last_check, 0) == RADIO_LINK_CHECK);
+    check_link(&h, l, 40000);
+    CHECK(l->used && l->check_failures == 2 && !l->check_unanswered);
+    check_link(&h, l, 60000);
+    CHECK(!l->used && !h.check_out && l[1].used);
+    CHECK(!sent.failures && sent.last_check == 40000);
+    CHECK(radio_link_check(60000, 0, sent.last_check, 1) == RADIO_LINK_CHECK);
+    *l = (link_t){ .used=1, .connected=1, .handle=2, .check_failures=2 };
+    on_acl(&h, acl, 5);
+    CHECK(l->check_failures == 2);
+    on_acl(&h, acl, sizeof acl);
+    CHECK(!l->check_failures);
+}
+
 static void lifecycle_table(void)
 {
     static const struct {
@@ -542,6 +569,7 @@ int main(void)
 {
     opening_stop_table();
     disconnect_table();
+    check_failure_table();
     lifecycle_table();
     link_check_table();
     rssi_reply_table();

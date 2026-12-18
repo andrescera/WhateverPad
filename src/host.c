@@ -1204,9 +1204,6 @@ void on_acl(host_t *h, const unsigned char *pkt, int len)
     dlen = (int)le16(pkt + 2);
     l = link_by_handle(h, hdr);
     if (!l || l->disconnecting || 4 + dlen > len) return;
-    l->last_acl = now_ms();
-    l->check_unanswered = 0;
-
     if (pb == 1) {                      /* continuation */
         if (!l->rx_need || l->rx_len + dlen > (int)sizeof l->rx) {
             l->rx_need = 0;
@@ -1220,6 +1217,8 @@ void on_acl(host_t *h, const unsigned char *pkt, int len)
         l->rx_len = dlen;
         l->rx_need = 4 + (int)le16(pkt + 4);
     }
+    l->last_acl = now_ms();
+    l->check_unanswered = l->check_failures = 0;
     if (l->rx_need && l->rx_len >= l->rx_need) {
         int need = l->rx_need;
         l->rx_need = 0;
@@ -2214,6 +2213,21 @@ static int yielding(const host_t *h, long now)
     return h->yield_at && now - h->yield_at < T_YIELD && !read_plan(h, now).events;
 }
 
+void check_link(host_t *h, link_t *l, long now)
+{
+    unsigned char p[2];
+    check_state state = { l->last_check, l->check_failures };
+    put16(p, l->handle);
+    h->check_out = 1;
+    h->check_handle = l->handle;
+    h->check_at = now;
+    h->check_out = send_cmd(h, 0x1405, p, 2);
+    state = check_admission(state, now, h->check_out);
+    l->last_check = state.last_check;
+    l->check_failures = state.failures;
+    if (state.failures >= RADIO_LINK_CHECK_TRIES) retire_local(h, l);
+}
+
 void host_poll(host_t *h, int timeout_ms)
 {
     long now;
@@ -2244,23 +2258,16 @@ void host_poll(host_t *h, int timeout_ms)
         for (i = 0; !h->check_out && i < HOST_MAX_PADS; i++) {
             link_t *l = &h->links[i];
             radio_link_action action;
-            unsigned char p[3];
 
             if (!l->used || !l->connected || l->disconnecting) continue;
             action = radio_link_check(now, l->last_acl, l->last_check, l->check_unanswered);
             if (action == RADIO_LINK_NOTHING) continue;
-            put16(p, l->handle);
             if (action == RADIO_LINK_GIVE_UP) {
                 log_line("pad %s: the chip gave no answer about this link, letting it go", addr_str(l->addr));
-                p[2] = 0x13;
                 link_disconnect(h, l, "link checks unanswered");
                 link_free(h, l);
             } else {
-                h->check_out = 1;
-                h->check_handle = l->handle;
-                h->check_at = now;
-                if (send_cmd(h, 0x1405, p, 2)) l->last_check = now;
-                else h->check_out = 0;
+                check_link(h, l, now);
             }
             break;
         }

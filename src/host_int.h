@@ -200,7 +200,7 @@ typedef struct {
     int pairing;            /* we found it in pairing mode */
     long t_create, t_conn;
     long last_acl, last_check;
-    int check_unanswered;
+    int check_unanswered, check_failures;
     long security_until, result_until, disconnect_until;
 
     int auth_sent, auth_ok, enc_sent, enc_on;
@@ -355,6 +355,7 @@ int  host_running(const host_t *h);
 void on_event(host_t *h, const unsigned char *ev, int len);
 void on_acl(host_t *h, const unsigned char *pkt, int len);
 void link_step(host_t *h, link_t *l, long now);
+void check_link(host_t *h, link_t *l, long now);
 int  hci_sync(host_t *h, unsigned op, const void *p, int plen);
 int  slot_of(host_t *h, const link_t *l);
 link_t *link_by_addr(host_t *h, const unsigned char *a);
