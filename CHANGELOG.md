@@ -15,6 +15,12 @@ the start-up notification, on the web page, and in the binary
 - README en inglés y en español (`README.md` y `README.es.md`), cada uno con un enlace al otro.
 - Se eliminan la guía de trabajo con una IA y las README de los demás idiomas.
 
+## 0.9.10-beta (18 December 2026 / 18 diciembre 2026)
+
+- When WhateverPad deliberately connects a second time during Xbox pairing, it keeps the key it just created instead of deleting it and pairing again.
+
+- Cuando WhateverPad se conecta por segunda vez de forma intencionada al emparejar un mando de Xbox, conserva la clave que acaba de crear en lugar de borrarla y volver a emparejar el mando.
+
 ## 0.9.9-beta (18 December 2026 / 18 diciembre 2026)
 
 - Stop during Bluetooth opening cancels the remaining setup and the pending Pair request.
