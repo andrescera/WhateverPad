@@ -21,10 +21,10 @@ typedef struct {
 typedef struct {
     unsigned long search, last_link, revision;
     unsigned long prepared; /* retry slot generation, zero before allocation */
-    int running, blocked, occupied;
+    int running, blocked, occupied, confirming;
 } fresh_context;
 
-typedef enum { FRESH_CANCEL, FRESH_WAIT, FRESH_PAGE } fresh_action;
+typedef enum { FRESH_CANCEL, FRESH_WAIT, FRESH_CONFIRM, FRESH_PAGE } fresh_action;
 fresh_action fresh_retry_action(fresh_retry retry, fresh_context current, long now);
 
 typedef enum { AUTH_WAIT, AUTH_SEND, AUTH_EXPIRED } auth_action;

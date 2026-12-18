@@ -131,7 +131,7 @@ int setup_expired(const link_t *l, long now)
 
 enum submission { NOT_SENT, SUBMITTED, UNCERTAIN };
 
-static fresh_action fresh_admission(host_t *h, const link_t *page, long now);
+static fresh_action fresh_admission(host_t *h, const link_t *page, long now, int confirming);
 
 int command_admitted(host_t *h, const link_t *setup, const link_t *page)
 {
@@ -139,7 +139,7 @@ int command_admitted(host_t *h, const link_t *setup, const link_t *page)
      * and the clock after it, not before read setup or tracing. */
     if (!host_running(h) || (setup && setup_expired(setup, now_ms()))) return 0;
     if (!page || !page->retry_revision) return 1;
-    return fresh_admission(h, page, now_ms()) == FRESH_PAGE;
+    return fresh_admission(h, page, now_ms(), 0) == FRESH_PAGE;
 }
 
 static enum submission submit_cmd(host_t *h, unsigned op, const void *p, int len, const link_t *page)
@@ -242,13 +242,14 @@ link_t *link_new(host_t *h, const unsigned char *addr)
     return NULL;
 }
 
-static void finish_link(host_t *h, link_t *l, drop_action outcome)
+static void finish_link(host_t *h, link_t *l, drop_action outcome, long observed)
 {
     db_rec *saved = db_find(h, l->le && l->le_s.bonded ? l->le_s.id_addr : l->addr);
     fresh_retry *r = &h->fresh;
     if (r->due && r->link == l->generation && !r->confirmed) {
         if (outcome == DROP_CONFIRMED && l->disconnecting && r->handle == l->handle &&
-            r->search == h->search && h->last_link == r->link && !memcmp(r->call, l->addr, 6))
+            !memcmp(r->call, l->addr, 6) &&
+            fresh_admission(h, NULL, observed, 1) == FRESH_CONFIRM)
             r->confirmed = 1;
         else
             r->due = 0;
@@ -267,7 +268,7 @@ static void finish_link(host_t *h, link_t *l, drop_action outcome)
 
 void link_free(host_t *h, link_t *l)
 {
-    finish_link(h, l, DROP_LOCAL);
+    finish_link(h, l, DROP_LOCAL, 0);
 }
 
 static void retire_local(host_t *h, link_t *l)
@@ -277,25 +278,28 @@ static void retire_local(host_t *h, link_t *l)
     link_free(h, l);
 }
 
-void link_disconnect(host_t *h, link_t *l, const char *why)
+/* Return the same request time used for the teardown deadline. */
+long link_disconnect(host_t *h, link_t *l, const char *why)
 {
     unsigned char p[3];
 
     if (!l->connected) {
         log_line("pad %s: dropped (%s)", addr_str(l->addr), why);
         link_free(h, l);
-        return;
+        return 0;
     }
-    if (l->disconnecting) return;
+    if (l->disconnecting) return 0;
     log_line("pad %s: disconnecting (%s)", addr_str(l->addr), why);
     put16(p, l->handle);
     p[2] = 0x13;                        /* remote user terminated */
-    l->disconnect_until = radio_event_deadline(RADIO_WINDOW_DISCONNECT, now_ms(), 0);
+    long requested = now_ms();
+    l->disconnect_until = radio_event_deadline(RADIO_WINDOW_DISCONNECT, requested, 0);
     /* Dispatch can still hold references into this slot. Reap in link_step. */
     l->disconnecting = 1;
     l->security_until = l->result_until = 0;
     if (!send_cmd(h, OP_DISCONNECT, p, 3))
         l->disconnect_until = 0;
+    return requested;
 }
 
 /* ---- paired-pad store ----------------------------------------------------- */
@@ -682,9 +686,8 @@ static void on_signaling(host_t *h, link_t *l, const unsigned char *d, int len)
                     h->fresh_left > 0 && !l->retry_revision && l->search == h->search &&
                     l->generation == h->last_link && memcmp(h->last_call, l->addr, 6) == 0 &&
                     now_ms() < h->pair_until) {
-                    long requested = now_ms();
                     h->fresh_left--;                    /* the search window is not stretched */
-                    link_disconnect(h, l, "no resources for a channel: a fresh link is made");
+                    long requested = link_disconnect(h, l, "no resources for a channel: a fresh link is made");
                     fresh_disconnect(h, l, requested);
                     break;
                 }
@@ -1365,11 +1368,12 @@ link_t *prepare_pair(host_t *h, const unsigned char *rec)
     return l;
 }
 
-static fresh_action fresh_admission(host_t *h, const link_t *page, long now)
+static fresh_action fresh_admission(host_t *h, const link_t *page, long now, int confirming)
 {
     const fresh_retry *r = &h->fresh;
     const db_rec *key = db_find(h, r->call);
     fresh_context c = {
+        .confirming=confirming,
         .search=h->search, .last_link=h->last_link,
         .prepared=page ? page->generation : 0,
         .revision=key && !key->le ? key->classic_revision : 0,
@@ -1386,7 +1390,7 @@ link_t *take_repage(host_t *h, long now)
 {
     fresh_retry *r = &h->fresh;
     if (r->due) {
-        fresh_action action = host_running(h) ? fresh_admission(h, NULL, now) : FRESH_CANCEL;
+        fresh_action action = host_running(h) ? fresh_admission(h, NULL, now, 0) : FRESH_CANCEL;
         if (action == FRESH_WAIT) return NULL;
         r->due = 0;
         if (action != FRESH_PAGE) return NULL;
@@ -1848,17 +1852,19 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         log_line("pad %s: connected", addr_str(l->addr));
         break;
 
-    case 0x05:  /* Disconnection Complete: status, handle, reason */
+    case 0x05: {  /* Disconnection Complete: status, handle, reason */
         if (len != 6 || ev[1] != 4 || !(l = link_by_handle(h, le16(ev + 3))) ||
             l->handle != le16(ev + 3)) break;
+        long observed = now_ms();
         if (ev[2] || (l->disconnecting &&
-            disconnect_outcome(now_ms(), l->disconnect_until, ev[2]) != DROP_CONFIRMED)) {
+            disconnect_outcome(observed, l->disconnect_until, ev[2]) != DROP_CONFIRMED)) {
             retire_local(h, l);
             break;
         }
         log_line("pad %s: disconnected", addr_str(l->addr));
-        finish_link(h, l, DROP_CONFIRMED);
+        finish_link(h, l, DROP_CONFIRMED, observed);
         break;
+    }
 
     case 0x06:  /* Authentication Complete: status, handle */
         if (len < 5 || !accepts_security(l = link_by_handle(h, le16(ev + 3)))) break;

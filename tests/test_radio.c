@@ -224,6 +224,68 @@ static void test_final_page_admission(const host_t *confirmed)
     }
 }
 
+static void retry_ordering(const host_t *source, const unsigned char *complete)
+{
+    /* S: task-8 request marker, handle, successful terminal and +34 ms.
+     * D: offsets from request, including independently delayed C04 clocks
+     * from the timing review. F: clock hook, no transport during cleanup. */
+    enum { BEFORE_REQUEST = -1, NO_EVENT = -2 };
+    static const struct {
+        const char *row;
+        int gap, poll, confirmation, pages;
+    } orders[] = {
+        {"A", 0,-1,34,1},         {"B", 1100,-1,3001,0},
+        {"C", 0,10,34,1},         {"D", 1100,10,3001,0},
+        {"E", 0,35,34,1},         {"F", 0,7000,34,1},
+        {"G", 1100,3010,3001,0},  {"H", 1100,3001,3002,0},
+        {"I", 0,3000,BEFORE_REQUEST,0}, {"J", 3100,3135,3134,0},
+        {"K", 1100,3001,3000,0},  {"K-tie", 1100,3000,3000,0},
+        {"L", 1100,3000,2999,1},  {"L-cancel", 1100,3000,3001,0},
+        {"M", 1100,3001,3001,0},  {"M-lost", 1100,3010,NO_EVENT,0},
+        {"N", 0,3000,0,1},        {"C04", 1100,3100,3100,0},
+        {"gap", 0,7000,7000,0}
+    };
+    const long start = 31777351;
+    for (size_t i = 0; i < sizeof orders / sizeof orders[0]; i++) {
+        host_t h = *source;
+        link_t *l = h.links;
+        int failures = g_fail;
+        long poll = start + orders[i].poll;
+        long event = start + orders[i].confirmation;
+        if (poll < start) CHECK(!take_repage(&h, poll));
+        if (orders[i].confirmation != BEFORE_REQUEST) {
+            l->disconnecting = 1;
+            l->disconnect_until = radio_event_deadline(RADIO_WINDOW_DISCONNECT,
+                                                       start + orders[i].gap, 0);
+            fresh_disconnect(&h, l, start);
+        }
+        if (poll >= start && poll < event) {
+            CHECK(!take_repage(&h, poll));
+            if (poll >= start + 3000) CHECK(!h.fresh.due);
+        }
+        if (orders[i].confirmation != NO_EVENT) {
+            tick = event;
+            h.ev.running = stop_requested;
+            on_event(&h, complete, 6);
+            h.ev.running = NULL;
+            CHECK(!l->used);
+            if (orders[i].gap == 1100 && orders[i].confirmation < 3100)
+                CHECK(h.db[0].reconnect_until > tick); /* normal retirement */
+            if (!orders[i].pages) CHECK(!h.fresh.confirmed && !h.fresh.due);
+        }
+        if (poll >= event && poll < start + 3000) CHECK(!take_repage(&h, poll));
+        tick = poll > event ? poll : event;
+        if (tick < start + 3000) tick = start + 3000;
+        CHECK(!!take_repage(&h, tick) == orders[i].pages);
+        CHECK(!h.fresh.due);
+        h.ev.running = stop_requested;
+        on_event(&h, complete, 6); /* D: duplicate, or first event after cancellation */
+        h.ev.running = NULL;
+        CHECK(!h.fresh.due && !take_repage(&h, tick + 1) && db_find(&h, source->last_call));
+        if (g_fail != failures) printf("  FAIL ordering %s\n", orders[i].row);
+    }
+}
+
 static void cancelled_drops(const host_t *pending, const unsigned char *complete)
 {
     /* D: vary one condition on the S pending disconnect. F: Stop callback
@@ -361,6 +423,7 @@ static void fresh_key_retry(void)
     CHECK(l->auth_ok && l->enc_on && db_find(&h, call));
     CHECK(classic_key(&h, l) == db_find(&h, call));
     unsent_fresh_drop(h);
+    retry_ordering(&h, complete);
     tick = 31777351;
     /* D: submitted disconnect, existing timers, without a radio. */
     l->disconnecting = 1;

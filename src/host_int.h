@@ -377,7 +377,7 @@ link_t *prepare_pair(host_t *h, const unsigned char *rec);
 link_t *take_repage(host_t *h, long now);
 void fresh_disconnect(host_t *h, link_t *l, long requested);
 const db_rec *classic_key(host_t *h, const link_t *l);
-void link_disconnect(host_t *h, link_t *l, const char *why);
+long link_disconnect(host_t *h, link_t *l, const char *why);
 void link_ready(host_t *h, link_t *l);
 void link_input(host_t *h, link_t *l, const unsigned char *rep, int len);
 int  l2_send(host_t *h, link_t *l, unsigned cid, const unsigned char *d, int len);

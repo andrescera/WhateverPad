@@ -38,10 +38,13 @@ fresh_action fresh_retry_action(fresh_retry r, fresh_context c, long now)
         !r.revision || r.revision != c.revision) return FRESH_CANCEL;
     if (c.prepared) {
         /* The timer was consumed when we allocated the retry slot. */
-        if (r.due || c.prepared != c.last_link) return FRESH_CANCEL;
+        if (c.confirming || r.due || c.prepared != c.last_link) return FRESH_CANCEL;
     } else {
         if (!r.due || r.link != c.last_link) return FRESH_CANCEL;
-        if (now < r.due) return FRESH_WAIT;
+        /* The pump can dispatch a terminal before the first overdue poll.
+         * Only a terminal observed strictly inside the wait can arm a page. */
+        if (now < r.due) return c.confirming ? FRESH_CONFIRM : FRESH_WAIT;
+        if (c.confirming) return FRESH_CANCEL;
     }
     return r.confirmed && !c.occupied ? FRESH_PAGE : FRESH_CANCEL;
 }
