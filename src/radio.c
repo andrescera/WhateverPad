@@ -32,6 +32,15 @@ drop_action disconnect_outcome(long now, long deadline, int status)
     return status == 0 ? DROP_CONFIRMED : DROP_WAIT;
 }
 
+fresh_action fresh_retry_action(fresh_retry r, fresh_context c, long now)
+{
+    if (!r.due || !c.running || c.blocked || now >= r.expires ||
+        r.search != c.search || r.link != c.last_link ||
+        !r.revision || r.revision != c.revision) return FRESH_CANCEL;
+    if (now < r.due) return FRESH_WAIT;
+    return r.confirmed && !c.occupied ? FRESH_PAGE : FRESH_CANCEL;
+}
+
 long radio_event_deadline(radio_window_kind kind, long started, int attempt)
 {
     switch (kind) {

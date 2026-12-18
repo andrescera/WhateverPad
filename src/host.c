@@ -222,6 +222,9 @@ link_t *link_new(host_t *h, const unsigned char *addr)
         if (l->used) continue;
         memset(l, 0, sizeof *l);
         l->used = 1;
+        l->generation = ++h->next_link;
+        if (h->fresh.due && !memcmp(h->fresh.call, addr, 6))
+            h->fresh.due = 0; /* an incoming replacement wins even if it later fails */
         memcpy(l->addr, addr, 6);
         l->t_create = now_ms();
         chan_init(&l->sdp, PSM_SDP, CID_SDP);
@@ -234,9 +237,18 @@ link_t *link_new(host_t *h, const unsigned char *addr)
     return NULL;
 }
 
-void link_free(host_t *h, link_t *l)
+static void finish_link(host_t *h, link_t *l, drop_action outcome)
 {
     db_rec *saved = db_find(h, l->le && l->le_s.bonded ? l->le_s.id_addr : l->addr);
+    fresh_retry *r = &h->fresh;
+    if (r->due && r->link == l->generation && !r->confirmed) {
+        if (outcome == DROP_CONFIRMED && l->disconnecting && r->handle == l->handle &&
+            r->search == h->search && h->last_link == r->link && !memcmp(r->call, l->addr, 6))
+            r->confirmed = 1;
+        else
+            r->due = 0;
+    }
+    if (outcome == DROP_CONFIRMED) l->disconnecting = 0;
     if (l->disconnecting && !memcmp(h->last_call, l->addr, 6))
         h->repage_at = 0;  /* local retirement is not a confirmed disconnect */
     if (!h->dead && !h->closing && !l->disconnecting && l->connected && saved)
@@ -246,6 +258,11 @@ void link_free(host_t *h, link_t *l)
     if (l->announced && h->ev.on_disconnect) h->ev.on_disconnect(h->ev.ud, slot_of(h, l));
     memset(l, 0, sizeof *l);
     if (!h->closing) apply_read_plan(h);
+}
+
+void link_free(host_t *h, link_t *l)
+{
+    finish_link(h, l, DROP_LOCAL);
 }
 
 static void retire_local(host_t *h, link_t *l)
@@ -285,6 +302,32 @@ db_rec *db_find(host_t *h, const unsigned char *addr)
     for (i = 0; i < h->ndb; i++)
         if (memcmp(h->db[i].addr, addr, 6) == 0) return &h->db[i];
     return NULL;
+}
+
+const db_rec *classic_key(host_t *h, const link_t *l)
+{
+    const db_rec *r = db_find(h, l->addr);
+    if (l->le || !r || r->le || !r->classic_revision) return NULL;
+    if (l->retry_revision && l->retry_revision != r->classic_revision) return NULL;
+    return r;
+}
+
+/* Only the SDP resource-refusal path calls this, after requesting teardown.
+ * Keep the address reserved until a new Pair, even on failure: a repeated
+ * inquiry result must not silently turn this into another pairing exchange. */
+void fresh_disconnect(host_t *h, link_t *l, long requested)
+{
+    const db_rec *key = classic_key(h, l);
+    fresh_retry *r = &h->fresh;
+    *r = (fresh_retry){ .link=l->generation, .search=l->search, .handle=l->handle,
+                       .expires=h->pair_until };
+    memcpy(r->call, h->last_call, sizeof r->call);
+    h->repage_at = 0;
+    if (l->disconnecting && l->disconnect_until && l->enc_on && l->auth_ok &&
+        key && key->classic_revision == l->notified_revision) {
+        r->revision = l->notified_revision;
+        r->due = requested + T_FRESH_LINK;
+    }
 }
 
 /* The store file: a magic string, then one fixed-size record per pad:
@@ -356,6 +399,10 @@ static void db_load(host_t *h)
         memcpy(d->rand, r + 31, 8);
         memcpy(d->irk, r + 39, 16);
         d->has_irk = r[55];
+        /* Reopening in this session: ID-only records have zero key bytes.
+         * Loaded keys never count as notifications on a new link. */
+        if (!d->le && memcmp(d->key, (unsigned char[16]){0}, 16))
+            d->classic_revision = ++h->next_revision;
     }
     fclose(f);
     log_line("store: %d paired pad(s)", h->ndb);
@@ -367,6 +414,7 @@ db_rec *db_put(host_t *h, const unsigned char *addr)
 
     if (d) return d;
     if (h->ndb == DB_MAX) {             /* full: forget the oldest */
+        if (!memcmp(h->fresh.call, h->db[0].addr, 6)) h->fresh.due = 0;
         memmove(h->db, h->db + 1, sizeof h->db[0] * (DB_MAX - 1));
         h->ndb--;
     }
@@ -381,6 +429,7 @@ void db_forget(host_t *h, const unsigned char *addr)
     db_rec *d = db_find(h, addr);
 
     if (!d) return;
+    if (!memcmp(h->fresh.call, addr, 6)) h->fresh.due = 0;
     memmove(d, d + 1, sizeof *d * (size_t)(h->ndb - (d - h->db) - 1));
     h->ndb--;
     db_save(h);
@@ -625,10 +674,13 @@ static void on_signaling(host_t *h, link_t *l, const unsigned char *d, int len)
                  * instead of waiting out the eight refusals: at most
                  * FRESH_LINK_TRIES per search, then the refusals run out as before. */
                 if (le16(c + 4) == 4 && l->pairing && ch->psm == 0x01 && ch->refused >= 3 &&
-                    h->fresh_left > 0 && memcmp(h->last_call, l->addr, 6) == 0) {
+                    h->fresh_left > 0 && !l->retry_revision && l->search == h->search &&
+                    l->generation == h->last_link && memcmp(h->last_call, l->addr, 6) == 0 &&
+                    now_ms() < h->pair_until) {
+                    long requested = now_ms();
                     h->fresh_left--;                    /* the search window is not stretched */
-                    h->repage_at = now_ms() + T_FRESH_LINK;
                     link_disconnect(h, l, "no resources for a channel: a fresh link is made");
+                    fresh_disconnect(h, l, requested);
                     break;
                 }
                 if (ch->refused >= 8)
@@ -1096,6 +1148,8 @@ void link_ready(host_t *h, link_t *l)
 
     if (l->disconnecting || setup_expired(l, now_ms())) return;
     l->ready = 1;
+    if (l->retry_revision && l->search == h->search) h->fresh = (fresh_retry){0};
+    l->retry_revision = 0;
     l->ssp_stage = 0;
     if (memcmp(h->last_call, l->addr, 6) == 0) {    /* the call worked: no extra tries left */
         h->repage_left = 0;
@@ -1273,26 +1327,72 @@ static int owns_inquiry(const host_t *h)
     return h->inquiring == INQUIRY_PENDING || h->inquiring == INQUIRY_ACTIVE;
 }
 
-static void pair_with(host_t *h, const unsigned char *rec)
+static link_t *prepare_call(host_t *h, const unsigned char *rec, unsigned long reuse)
 {
-    unsigned char p[13];
     link_t *l;
 
     if (h->discovery_blocked || is_banned(h, rec) || link_by_addr(h, rec) ||
-        (h->collision_blocked && memcmp(h->collision_addr, rec, 6) == 0)) return;
-    if (db_find(h, rec)) {
-        log_line("pad %s: in pairing mode again, forgetting its old key", addr_str(rec));
-        db_forget(h, rec);
-    }
+        (h->collision_blocked && memcmp(h->collision_addr, rec, 6) == 0)) return NULL;
+    if (!reuse && h->fresh.link && !memcmp(h->fresh.call, rec, 6)) return NULL;
     l = link_new(h, rec);
     if (!l) {
         log_line("pairing: no free slot");
-        return;
+        return NULL;
     }
+    h->fresh.due = 0;
+    if (!reuse && db_find(h, rec)) {
+        log_line("pad %s: in pairing mode again, forgetting its old key", addr_str(rec));
+        db_forget(h, rec);
+    }
+    l->retry_revision = reuse;
+    l->search = h->search;
+    h->last_link = l->generation;
     l->pairing = 1;
     l->cod = (uint32_t)rec[8] | (uint32_t)rec[9] << 8 | (uint32_t)rec[10] << 16;
     memcpy(h->last_call, rec, sizeof h->last_call);
-    if (!h->in_repage) h->repage_left = REPAGE_TRIES;      /* a new call gets its extra tries */
+    return l;
+}
+
+link_t *prepare_pair(host_t *h, const unsigned char *rec)
+{
+    link_t *l = prepare_call(h, rec, 0);
+    if (l) h->repage_left = REPAGE_TRIES;
+    return l;
+}
+
+link_t *take_repage(host_t *h, long now)
+{
+    fresh_retry *r = &h->fresh;
+    if (r->due) {
+        const db_rec *key = db_find(h, r->call);
+        fresh_context c = {
+            .search=h->search, .last_link=h->last_link,
+            .revision=key && !key->le ? key->classic_revision : 0,
+            .running=host_running(h) && !h->closing && !h->dead && now < h->pair_until &&
+                     !(h->ev.pair_request && *h->ev.pair_request),
+            .blocked=h->discovery_blocked || is_banned(h, r->call),
+            .occupied=link_by_addr(h, r->call) != NULL
+        };
+        fresh_action action = fresh_retry_action(*r, c, now);
+        if (action == FRESH_WAIT) return NULL;
+        r->due = 0;
+        if (action != FRESH_PAGE) return NULL;
+        h->reject_pending = 0;
+        return prepare_call(h, r->call, r->revision);
+    }
+    unsigned char rec[14];
+    if (!h->repage_at || now < h->repage_at) return NULL;
+    memcpy(rec, h->last_call, sizeof rec);
+    h->repage_at = 0;
+    h->reject_pending = 0;
+    return prepare_call(h, rec, 0);
+}
+
+static void pair_with(host_t *h, link_t *l)
+{
+    unsigned char p[13];
+    const unsigned char *rec = h->last_call;
+    if (!l) return;
     if (owns_inquiry(h)) send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
     h->inquiring = 0;
 
@@ -1302,7 +1402,9 @@ static void pair_with(host_t *h, const unsigned char *rec)
     p[9] = 0;
     put16(p + 10, le16(rec + 11) | 0x8000);   /* clock offset, valid */
     p[12] = 1;                          /* allow role switch */
-    if (!send_cmd(h, OP_CREATE_CONNECTION, p, 13)) {
+    if ((l->retry_revision && (now_ms() >= h->fresh.expires ||
+         (h->ev.pair_request && *h->ev.pair_request))) ||
+        !send_cmd(h, OP_CREATE_CONNECTION, p, 13)) {
         log_line("pad %s: connection attempt not sent", addr_str(l->addr));
         link_free(h, l);
         return;
@@ -1514,7 +1616,7 @@ static void on_found(host_t *h, const unsigned char *rec, const unsigned char *e
     if (h->defer_at && memcmp(h->defer_rec, rec, 6) == 0) h->defer_at = 0;
     log_line("found gamepad %s (class %06x) after %ld ms of search", addr_str(rec), (unsigned)cod,
              now_ms() - h->search_started);
-    pair_with(h, rec);
+    pair_with(h, prepare_pair(h, rec));
     {
         link_t *nl = link_by_addr(h, rec);
         if (nl) eir_name(eir, eir_len, nl->name, (int)sizeof nl->name);
@@ -1549,7 +1651,8 @@ static void trace_linking(host_t *h, const unsigned char *ev, int len)
         if (h->links[i].used && !h->links[i].ready) linking = 1;   /* pairing or reconnecting */
     if (!linking) return;
     budget--;
-    for (k = 0; k < len && k < 12; k++) snprintf(hex + 3 * k, 4, "%02x ", ev[k]);
+    for (k = 0; k < len && k < (ev[0] == 0x18 ? 8 : 12); k++)
+        snprintf(hex + 3 * k, 4, "%02x ", ev[k]);
     log_line("link event: %s(len %d)", hex, len);
 }
 
@@ -1598,7 +1701,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         unsigned char c[64];
         int k = len < (int)sizeof c ? len : (int)sizeof c;
         memcpy(c, ev, (size_t)k);
-        if (ev[0] == 0x18 && k >= 24) memset(c + 8, 0, 16);            /* never a key in the log */
+        if (ev[0] == 0x18 && k > 8) memset(c + 8, 0, k < 24 ? k - 8 : 16);
         log_hex("trace ev", 0, c, len);
     }
     if ((ev[0] == 0x02 || ev[0] == 0x22 || ev[0] == 0x2f) && !inquiry_valid(ev, len)) {
@@ -1715,7 +1818,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
              * given up on: it is called again, up to REPAGE_TRIES more times,
              * and the search is held open meanwhile. Found late and called
              * once, it would otherwise be lost for a whole new search. */
-            if (ev[2] == 0x04 && l->pairing && !l->le && h->repage_left > 0 &&
+            if (ev[2] == 0x04 && l->pairing && !l->le && !l->retry_revision && h->repage_left > 0 &&
                 memcmp(h->last_call, l->addr, 6) == 0) {
                 long hold = now_ms() + T_REPAGE_WAIT + T_CONN_TIMEOUT + 5000;
                 h->repage_left--;
@@ -1746,9 +1849,8 @@ void on_event(host_t *h, const unsigned char *ev, int len)
             retire_local(h, l);
             break;
         }
-        l->disconnecting = 0;
         log_line("pad %s: disconnected (reason %#04x)", addr_str(l->addr), ev[5]);
-        link_free(h, l);
+        finish_link(h, l, DROP_CONFIRMED);
         break;
 
     case 0x06:  /* Authentication Complete: status, handle */
@@ -1819,6 +1921,9 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x0F:  /* Command Status: status, credits, opcode */
+        /* No handle: veto reuse on ambiguous failure, never retire a slot by opcode. */
+        if (len == 6 && ev[1] == 4 && ev[2] && le16(ev + 4) == OP_DISCONNECT &&
+            !h->fresh.confirmed) h->fresh.due = 0;
         if (len >= 6 && le16(ev + 4) == 0x2025 && ev[2] != 0) h->le_pk_pending = 0;
         if (len == 6 && ev[1] == 4 &&
             inquiry_status_owned(h->inquiring == INQUIRY_PENDING, le16(ev + 4))) {
@@ -1843,7 +1948,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
                 l = &h->links[i];
                 if (l->used && !l->connected && l->le == want_le &&
                     (l->pairing || want_le)) {
-                    if (!want_le && ev[2] == 0x0b && h->turned_down < TURNDOWN_TRIES) {
+                    if (!want_le && ev[2] == 0x0b && !l->retry_revision && h->turned_down < TURNDOWN_TRIES) {
                         /* Usually the pad itself is calling the console: it
                          * thinks it is still linked from an earlier session,
                          * and its call stays pending for the connection accept
@@ -1893,6 +1998,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
 
     case 0x16:  /* PIN Code Request: legacy pairing */
         if (len < 8 || !accepts_security(l = link_by_addr(h, ev + 2))) break;
+        if (l->retry_revision) goto re_pair;
         if (!l->security_until) l->security_until = now_ms() + T_SETUP_TIMEOUT;
         memset(p, 0, sizeof p);
         memcpy(p, ev + 2, 6);
@@ -1912,15 +2018,16 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x17:  /* Link Key Request */
-        if (len < 8 || !accepts_security(l = link_by_addr(h, ev + 2))) break;
+        if (len < 8 || !accepts_security(l = link_by_addr(h, ev + 2)) || l->le) break;
         if (!l->security_until) l->security_until = now_ms() + T_SETUP_TIMEOUT;
         {
-            db_rec *r = db_find(h, ev + 2);
+            const db_rec *r = classic_key(h, l);
             if (r) {
                 memcpy(p, ev + 2, 6);
                 memcpy(p + 6, r->key, 16);
                 send_cmd(h, OP_LINK_KEY_REPLY, p, 22);
             } else {
+                if (l->retry_revision) goto re_pair;
                 if (!send_cmd(h, OP_LINK_KEY_NEG_REPLY, ev + 2, 6)) break;
                 l = link_by_addr(h, ev + 2);
                 if (l) { l->ssp_stage = 1; l->t_ssp = now_ms(); }
@@ -1929,12 +2036,15 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x18:  /* Link Key Notification: addr, key, type */
-        if (len < 25 || !accepts_security(l = link_by_addr(h, ev + 2))) break;
+        if (len != 25 || ev[1] != 23 || !accepts_security(l = link_by_addr(h, ev + 2)) ||
+            l->le || !l->connected) break;
         if (!l->security_until) l->security_until = now_ms() + T_SETUP_TIMEOUT;
         {
             db_rec *r = db_put(h, ev + 2);
+            if (r->le) break;
             memcpy(r->key, ev + 8, 16);
             r->type = ev[24];
+            r->classic_revision = l->notified_revision = ++h->next_revision;
             db_save(h);
         }
         log_line("pad %s: paired, key stored", addr_str(ev + 2));
@@ -1942,6 +2052,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
 
     case 0x31:  /* IO Capability Request */
         if (len < 8 || !accepts_security(l = link_by_addr(h, ev + 2))) break;
+        if (l->retry_revision) goto re_pair;
         if (!l->security_until) l->security_until = now_ms() + T_SETUP_TIMEOUT;
         if (!send_io_cap_reply(h, ev + 2)) break;
         l->ssp_stage = 2;
@@ -1950,9 +2061,14 @@ void on_event(host_t *h, const unsigned char *ev, int len)
 
     case 0x33:  /* User Confirmation Request */
         if (len < 8 || !accepts_security(l = link_by_addr(h, ev + 2))) break;
+        if (l->retry_revision) goto re_pair;
         if (!l->security_until) l->security_until = now_ms() + T_SETUP_TIMEOUT;
         if (!send_cmd(h, OP_USER_CONFIRM_REPLY, ev + 2, 6)) break;
         l->ssp_stage = 3;
+        break;
+
+    re_pair:
+        link_disconnect(h, l, "fresh link needs new pairing; press Pair again");
         break;
 
     default:
@@ -2288,7 +2404,10 @@ void host_poll(host_t *h, int timeout_ms)
 
     if (!h) return;                     /* no Bluetooth: nothing to do */
 
-    if (!pump(h, timeout_ms)) return;
+    if (!pump(h, timeout_ms)) {
+        h->fresh.due = 0;
+        return;
+    }
     now = now_ms();
     /* First of all, so that what follows sees any event its replies brought. */
     if (!h->dead && !yielding(h, now)) {
@@ -2353,21 +2472,16 @@ void host_poll(host_t *h, int timeout_ms)
         h->defer_at = 0;
         log_line("found gamepad %s; no complete answer came in time, calling it anyway (%ld ms of search)",
                  addr_str(rec), now - h->search_started);
-        pair_with(h, rec);
+        pair_with(h, prepare_pair(h, rec));
         /* pair_with may allocate a link: do not start another inquiry in
          * this same poll with the stale value of linking. */
         for (i = 0; i < HOST_MAX_PADS; i++)
             if (h->links[i].used && h->links[i].pairing && !h->links[i].ready &&
                 !h->links[i].le) linking = 1;
     }
-    if (h->repage_at && now >= h->repage_at) {
-        unsigned char rec[14];
-        memcpy(rec, h->last_call, sizeof rec);
-        h->repage_at = 0;
-        h->reject_pending = 0;
-        h->in_repage = 1;
-        pair_with(h, rec);
-        h->in_repage = 0;
+    if ((h->fresh.due && (now >= h->fresh.due || now >= h->fresh.expires)) ||
+        (h->repage_at && now >= h->repage_at)) {
+        pair_with(h, take_repage(h, now_ms()));
         for (i = 0; i < HOST_MAX_PADS; i++)
             if (h->links[i].used && h->links[i].pairing && !h->links[i].ready &&
                 !h->links[i].le) linking = 1;
@@ -2378,7 +2492,7 @@ void host_poll(host_t *h, int timeout_ms)
         log_line("pairing: the pause for the system is over");
         host_pair(h, s);
     }
-    if (now < h->pair_until && !h->inquiring && !linking && !h->repage_at) start_inquiry(h);
+    if (now < h->pair_until && !h->inquiring && !linking && !h->repage_at && !h->fresh.due) start_inquiry(h);
     if (now >= h->pair_until && h->inquiring) {
         if (owns_inquiry(h)) send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
         h->inquiring = 0;
@@ -2392,6 +2506,8 @@ int host_pair(host_t *h, int seconds)
 
     if (!host_running(h)) return 0;
     /* A fresh request or cancellation must not inherit an old candidate. */
+    h->search++;
+    h->fresh = (fresh_retry){0};
     h->defer_at = 0;
     h->collision_blocked = 0;
     h->turned_down = 0;
@@ -2539,6 +2655,7 @@ int host_forget_all(host_t *h)
     int n = h->ndb;
 
     if (!n) return 0;
+    h->fresh.due = 0;
     h->ndb = 0;
     memset(h->db, 0, sizeof h->db);
     db_save(h);

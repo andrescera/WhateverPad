@@ -87,6 +87,203 @@ static void inquiry_ownership_table(void)
 static long tick;
 static long test_time(void) { return tick; }
 
+static void cancelled_drops(const host_t *pending, const unsigned char *complete)
+{
+    /* D: vary one condition on the S pending disconnect. F: Stop callback
+     * prevents transport access only during slot cleanup, not at page time. */
+    enum { LOST, LOCAL, FAILED, WRONG_LINK, WRONG_HANDLE, SUPERSEDED, LATE, UNSENT, REFUSED };
+    for (int edge = LOST; edge <= REFUSED; edge++) {
+        host_t h = *pending;
+        link_t *l = h.links;
+        unsigned char event[6];
+        const unsigned char refused[] = {0x0f,4,1,1,6,4};
+        memcpy(event, complete, sizeof event);
+        tick = 31777385;
+        h.ev.running = stop_requested;
+        switch (edge) {
+        case LOCAL: link_free(&h, l); break;
+        case FAILED: event[2] = 1; break;
+        case WRONG_LINK: l->generation++; break;
+        case WRONG_HANDLE: event[3]++; break;
+        case SUPERSEDED: h.last_link++; break;
+        case LATE: tick = l->disconnect_until; link_step(&h, l, tick); break;
+        case UNSENT: l->disconnect_until = 0; fresh_disconnect(&h, l, 31777351); break;
+        case REFUSED: on_event(&h, refused, sizeof refused); break;
+        }
+        if (edge != LOST) on_event(&h, event, sizeof event);
+        h.ev.running = NULL;
+        tick = 31780352;
+        CHECK(!h.fresh.confirmed);
+        CHECK(!take_repage(&h, tick) && !h.fresh.due);
+        CHECK(!take_repage(&h, tick + 1));
+    }
+}
+
+static void cancelled_pages(const host_t *confirmed)
+{
+    /* D: changes during the interval after S successful teardown. */
+    enum { STOP, EXPIRED, FORGET, EVICT, REPLACED, LE, BAN, NEW_SEARCH, PAIR_LATCHED,
+           INCOMING, FULL, OTHER_CALL };
+    for (int edge = STOP; edge <= OTHER_CALL; edge++) {
+        host_t h = *confirmed;
+        const unsigned char *addr = h.last_call;
+        volatile int requested = 1;
+        tick = 31780352;
+        switch (edge) {
+        case STOP: h.ev.running = stop_requested; break;
+        case EXPIRED: h.pair_until = tick; break;
+        case FORGET: CHECK(host_forget(&h, addr)); break;
+        case EVICT:
+            for (int i = 0; i < DB_MAX; i++) db_put(&h, (unsigned char[6]){i+1});
+            CHECK(!db_find(&h, addr));
+            break;
+        case REPLACED: h.db[0].classic_revision++; break;
+        case LE: h.db[0].le = 1; break;
+        case BAN: memcpy(h.ban[h.n_ban++], addr, 6); break;
+        case NEW_SEARCH: h.search++; break;
+        case PAIR_LATCHED: h.ev.pair_request = &requested; break;
+        case INCOMING: {
+            unsigned char request[12] = {4,10};
+            memcpy(request+2, addr, 6);
+            request[11] = 1;
+            h.ev.running = stop_requested; /* F: incoming slot allocated, accept unsent */
+            on_event(&h, request, sizeof request);
+            h.ev.running = NULL;
+            CHECK(!link_by_addr(&h, addr));
+            break;
+        }
+        case FULL:
+            for (int i = 0; i < HOST_MAX_PADS; i++) h.links[i].used = 1;
+            break;
+        case OTHER_CALL: CHECK(prepare_pair(&h, (unsigned char[14]){1})); break;
+        }
+        CHECK(!take_repage(&h, tick) && !h.fresh.due);
+        CHECK(!take_repage(&h, tick + 1));
+        if (edge == FULL) CHECK(db_find(&h, addr));
+    }
+}
+
+static void unsent_fresh_drop(host_t h)
+{
+    /* D: constructed ACL response, not captured signaling bytes.
+     * S: handle 2, third refusal (4), clock. F: no transport after Stop. */
+    const unsigned char refusal[] = {2,0x20,16,0,12,0,1,0,3,1,8,0,0,0,0x40,0,4,0,0,0};
+    tick = 31777350;
+    h.ev.running = stop_requested;
+    h.fresh_left = 1;
+    h.links[0].sdp.st = CH_CONNECTING;
+    h.links[0].sdp.refused = 2;
+    on_acl(&h, refusal, sizeof refusal);
+    CHECK(!h.fresh_left && h.links[0].disconnecting && !h.links[0].disconnect_until);
+    link_step(&h, h.links, tick);
+    CHECK(!h.links[0].used && !h.fresh.due && !h.repage_at && db_find(&h, h.last_call));
+}
+
+static void page_timeout(host_t h, int fresh)
+{
+    /* D: page timeout for S address. Ordinary calls still get two extra
+     * tries at 500 ms intervals; the one fresh call never becomes one. */
+    unsigned char timeout[13] = {3,11,4};
+    memcpy(timeout+5, h.last_call, 6);
+    h.ev.running = stop_requested; /* F: no transport during cleanup */
+    on_event(&h, timeout, sizeof timeout);
+    h.ev.running = NULL;
+    if (fresh) {
+        CHECK(!h.repage_at && !take_repage(&h, tick+500) && db_find(&h, h.last_call));
+    } else {
+        CHECK(h.repage_left == 1 && !take_repage(&h, tick+499));
+        CHECK(take_repage(&h, tick+500) && h.repage_left == 1);
+    }
+}
+
+static void fresh_key_retry(void)
+{
+    /* S: reconstructed task-8-partB-pair, call record, handle and clocks.
+     * D: search end, unavailable store path and dummy key (no captured key).
+     * F: clock hook and Stop callback keep link retirement transport-free. */
+    const unsigned char call[] = {6,0xfa,0xab,0xea,0xb6,0x98,2,0,8,5,0,0x59,0x48,0xd0};
+    const unsigned char auth[] = {6,3,0,2,0}, encrypted[] = {8,4,0,2,0,1};
+    const unsigned char complete[] = {5,4,0,2,0,0x16};
+    unsigned char notification[25] = {0x18,23};
+    memcpy(notification + 2, call, 6);
+    notification[8] = 1;
+    host_t h = { .pair_until=31800000, .db_path="/dev/null/pads.db" };
+    ph_clock_hook = test_time;
+    tick = 31772969;
+    link_t *l = prepare_pair(&h, call);
+    page_timeout(h, 0);
+    l->connected = 1;
+    l->handle = 2;
+    l->t_conn = 31773106;
+    tick = 31773972;
+    on_event(&h, notification, sizeof notification);
+    tick = 31773973;
+    on_event(&h, auth, sizeof auth);
+    tick = 31774023;
+    on_event(&h, encrypted, sizeof encrypted);
+    CHECK(l->auth_ok && l->enc_on && db_find(&h, call));
+    CHECK(classic_key(&h, l) == db_find(&h, call));
+    unsent_fresh_drop(h);
+    tick = 31777351;
+    /* D: submitted disconnect, existing timers, without a radio. */
+    l->disconnecting = 1;
+    l->disconnect_until = radio_event_deadline(RADIO_WINDOW_DISCONNECT, tick, 0);
+    fresh_disconnect(&h, l, tick);
+    CHECK(h.fresh.due == 31780351 && !h.fresh.confirmed); /* D: request + 3000 */
+    cancelled_drops(&h, complete);
+    tick = 31777385;
+    h.ev.running = stop_requested;
+    on_event(&h, complete, sizeof complete);
+    h.ev.running = NULL;
+    CHECK(h.fresh.confirmed && !take_repage(&h, 31780350)); /* D: 1 ms early */
+    cancelled_pages(&h);
+    tick = 31780352;
+    l = take_repage(&h, tick);
+    CHECK(l && l->pairing && db_find(&h, call) && db_find(&h, call)->key[0] == 1);
+    CHECK(l && auth_due((auth_state){.connected=31780567,.pairing=l->pairing},31780567) == AUTH_SEND);
+    CHECK(!take_repage(&h, 31780366));
+    CHECK(l && classic_key(&h, l) == db_find(&h, call));
+    page_timeout(h, 1);
+    /* D: silence is not rejection; a request to start SSP ends this try,
+     * never an automatic negative reply/new pairing. */
+    if (l) {
+        unsigned char capabilities[8] = {0x31,6};
+        memcpy(capabilities+2, call, 6);
+        l->connected = l->auth_sent = 1;
+        l->t_conn = 31780567; /* S */
+        tick = 31781508; /* S second encryption clock; D no reply here */
+        link_step(&h, l, tick);
+        CHECK(!l->disconnecting && !l->ssp_stage);
+        h.ev.running = stop_requested;
+        on_event(&h, capabilities, sizeof capabilities);
+        CHECK(l->disconnecting && !l->ssp_stage);
+        link_step(&h, l, tick);
+        CHECK(!l->used && !prepare_pair(&h, call) && db_find(&h, call));
+    }
+    /* D: new Pair during yield opens a saved reconnect window without
+     * deletion. Only actual rediscovery with a free slot replaces the key. */
+    h.ev.running = NULL;
+    h.pair_until = h.db[0].reconnect_until = 0;
+    h.yield_at = tick;
+    CHECK(host_pair(&h, 60) && db_find(&h, call));
+    for (int i = 0; i < HOST_MAX_PADS; i++) h.links[i].used = 1;
+    CHECK(!prepare_pair(&h, call) && db_find(&h, call));
+    h.links[0].used = 0;
+    l = prepare_pair(&h, call);
+    CHECK(l && !db_find(&h, call));
+    db_put(&h, call)->vid = 0x045e; /* S vendor, D ID-only record */
+    CHECK(l && !classic_key(&h, l));
+    /* D: an LE link cannot mint a Classic key. */
+    if (l) {
+        l->connected = l->le = 1;
+        l->t_conn = tick;
+        on_event(&h, notification, sizeof notification);
+        l->le = 0;
+        CHECK(!classic_key(&h, l));
+    }
+    ph_clock_hook = NULL;
+}
+
 typedef struct {
     int request_stop, stopped, calls;
 } idle_cutover;
@@ -723,6 +920,7 @@ static void idle_read_cap(void)
 
 int main(void)
 {
+    fresh_key_retry();
     opening_stop_table();
     inquiry_ownership_table();
     stop_during_first_wait();

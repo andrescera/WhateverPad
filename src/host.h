@@ -35,6 +35,8 @@ typedef struct {
     void (*idle)(void *ud);
     /* Non-reentrant, sticky cancellation check; unlike idle, never serves web. */
     int (*running)(void *ud);
+    /* Pair can be latched by idle before the main loop calls host_pair. */
+    const volatile int *pair_request;
 } host_events;
 
 /* Prepares the controller and loads the paired pads from db_path. Returns
