@@ -350,7 +350,8 @@ static int op_cmd(void *ctx, unsigned opcode, const void *params, int plen)
     put16(pkt, opcode);
     pkt[2] = (unsigned char)plen;
     if (plen) memcpy(pkt + 3, params, (size_t)plen);
-    hci_diag_capture(&c->last_cmd, HCI_DIAG_COMMAND, pkt, 3 + plen);
+    /* Command parameters can echo addresses and handles from a fragment. */
+    hci_diag_capture(&c->last_cmd, HCI_DIAG_COMMAND, pkt, 3);
 
     memset(&req, 0, sizeof req);
     req.ucr_data = pkt;
@@ -776,5 +777,6 @@ int hci_usb_open(hci_t *out)
              c->n_event, c->n_acl);
     out->ops = &k_usb_ops;
     out->ctx = c;
+    out->framed_events = 0;
     return 1;
 }

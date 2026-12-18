@@ -358,6 +358,8 @@ extern tune_t g_tune;
 const char *addr_str(const unsigned char *a);
 int  send_cmd(host_t *h, unsigned op, const void *p, int len);
 int  host_running(const host_t *h);
+int command_admitted(host_t *h, const link_t *setup, const link_t *page);
+int dialog_reply(const host_t *h, unsigned op, unsigned char *reply);
 typedef enum { DISPATCH_IDLE, DISPATCH_EVENT, DISPATCH_ACL } dispatch_kind;
 int host_dispatch(host_t *h, dispatch_kind kind, const unsigned char *buf, int len);
 int  host_goodbye(const host_t *h, radio_cmd *cmds);

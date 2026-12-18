@@ -22,12 +22,10 @@ static const pad_output k_player_colours[HOST_MAX_PADS] = {
 
 const char *addr_str(const unsigned char *a)
 {
-    static char buf[4][18];
-    static int which;
-    char *s = buf[which++ & 3];
-
-    snprintf(s, 18, "%02X:%02X:%02X:%02X:%02X:%02X", a[5], a[4], a[3], a[2], a[1], a[0]);
-    return s;
+    /* Log-only formatter shared with LE. Stored addresses can originate
+     * in a partial inquiry or completion, even after dispatch returns. */
+    (void)a;
+    return "[omitted]";
 }
 
 /* mask_conn is off by default: leaving Connection Request out is not proven
@@ -133,7 +131,18 @@ int setup_expired(const link_t *l, long now)
 
 enum submission { NOT_SENT, SUBMITTED, UNCERTAIN };
 
-static enum submission submit_cmd(host_t *h, unsigned op, const void *p, int len)
+static fresh_action fresh_admission(host_t *h, const link_t *page, long now);
+
+int command_admitted(host_t *h, const link_t *setup, const link_t *page)
+{
+    /* running() may latch Pair and still return true. Read both the latch
+     * and the clock after it, not before read setup or tracing. */
+    if (!host_running(h) || (setup && setup_expired(setup, now_ms()))) return 0;
+    if (!page || !page->retry_revision) return 1;
+    return fresh_admission(h, page, now_ms()) == FRESH_PAGE;
+}
+
+static enum submission submit_cmd(host_t *h, unsigned op, const void *p, int len, const link_t *page)
 {
     long previous = h->command_until;
     int short_tail = !h->reply_waits && op != 0x1405 && op != OP_DISCONNECT && op != 0x2025;
@@ -163,8 +172,9 @@ static enum submission submit_cmd(host_t *h, unsigned op, const void *p, int len
         log_line("command %#06x: receive prerequisite not ready", op);
         return NOT_SENT;
     }
-    if (g_tune.trace) log_hex("trace cmd", op, p, len, hci_diag_params(op, len));
-    int admitted = host_running(h) && (!setup_link || !setup_expired(setup_link, now_ms()));
+    if (g_tune.trace)
+        log_hex("trace cmd", op, p, len, h->hci.framed_events ? hci_diag_params(op, len) : 0);
+    int admitted = command_admitted(h, setup_link, page);
     ok = admitted && h->hci.ops->cmd(h->hci.ctx, op, p, len);
     if (!ok) {
         h->command_until = previous;
@@ -176,7 +186,7 @@ static enum submission submit_cmd(host_t *h, unsigned op, const void *p, int len
 
 int send_cmd(host_t *h, unsigned op, const void *p, int len)
 {
-    return submit_cmd(h, op, p, len) == SUBMITTED;
+    return submit_cmd(h, op, p, len, NULL) == SUBMITTED;
 }
 
 int slot_of(host_t *h, const link_t *l) { return (int)(l - h->links); }
@@ -945,7 +955,7 @@ static void sdp_finish(host_t *h, link_t *l, int ok)
             log_line("pad %s: no Device ID record, treating it as generic", addr_str(l->addr));
         }
         if (!vid && !pid && ids_from_name(l->name, &vid, &pid))
-            log_line("pad %s: it says it is a \"%s\": read as %04x:%04x", addr_str(l->addr), l->name, vid, pid);
+            log_line("pad %s: name matched %04x:%04x", addr_str(l->addr), vid, pid);
         l->vid = vid;
         l->pid = pid;
         l->ids_known = 1;
@@ -1355,20 +1365,28 @@ link_t *prepare_pair(host_t *h, const unsigned char *rec)
     return l;
 }
 
+static fresh_action fresh_admission(host_t *h, const link_t *page, long now)
+{
+    const fresh_retry *r = &h->fresh;
+    const db_rec *key = db_find(h, r->call);
+    fresh_context c = {
+        .search=h->search, .last_link=h->last_link,
+        .prepared=page ? page->generation : 0,
+        .revision=key && !key->le ? key->classic_revision : 0,
+        .running=!h->closing && !h->dead && now < h->pair_until &&
+                 !(h->ev.pair_request && *h->ev.pair_request),
+        .blocked=h->discovery_blocked || is_banned(h, r->call) ||
+                 (page && (page->search != r->search || page->retry_revision != r->revision)),
+        .occupied=link_by_addr(h, r->call) != page
+    };
+    return fresh_retry_action(*r, c, now);
+}
+
 link_t *take_repage(host_t *h, long now)
 {
     fresh_retry *r = &h->fresh;
     if (r->due) {
-        const db_rec *key = db_find(h, r->call);
-        fresh_context c = {
-            .search=h->search, .last_link=h->last_link,
-            .revision=key && !key->le ? key->classic_revision : 0,
-            .running=host_running(h) && !h->closing && !h->dead && now < h->pair_until &&
-                     !(h->ev.pair_request && *h->ev.pair_request),
-            .blocked=h->discovery_blocked || is_banned(h, r->call),
-            .occupied=link_by_addr(h, r->call) != NULL
-        };
-        fresh_action action = fresh_retry_action(*r, c, now);
+        fresh_action action = host_running(h) ? fresh_admission(h, NULL, now) : FRESH_CANCEL;
         if (action == FRESH_WAIT) return NULL;
         r->due = 0;
         if (action != FRESH_PAGE) return NULL;
@@ -1399,12 +1417,12 @@ static void pair_with(host_t *h, link_t *l)
     p[12] = 1;                          /* allow role switch */
     if ((l->retry_revision && (now_ms() >= h->fresh.expires ||
          (h->ev.pair_request && *h->ev.pair_request))) ||
-        !send_cmd(h, OP_CREATE_CONNECTION, p, 13)) {
+        submit_cmd(h, OP_CREATE_CONNECTION, p, 13, l) != SUBMITTED) {
         log_line("pad %s: connection attempt not sent", addr_str(l->addr));
         link_free(h, l);
         return;
     }
-    {
+    if (h->hci.framed_events) {
         char hex[3 * 14 + 1];
         int k;
         for (k = 0; k < 14; k++) snprintf(hex + 3 * k, 4, "%02x ", rec[k]);
@@ -1465,7 +1483,7 @@ static void log_eir(host_t *h, const unsigned char *rec, const unsigned char *ei
     char out[200];
     int pos = 0, i;
 
-    if (now_ms() >= h->pair_until || !profile_class_is_gamepad(cod)) return;
+    if (!h->hci.framed_events || now_ms() >= h->pair_until || !profile_class_is_gamepad(cod)) return;
     for (i = 0; i + 1 < n && eir[i] > 0 && i + 1 + eir[i] <= n; i += 1 + eir[i]) {
         int type = eir[i + 1], dlen = eir[i] - 1, k;
         const unsigned char *d = eir + i + 2;
@@ -1571,7 +1589,7 @@ static void on_found(host_t *h, const unsigned char *rec, const unsigned char *e
     if (now_ms() >= h->pair_until) return;
     if (h->discovery_blocked || is_banned(h, rec)) return;          /* banned: not even looked at */
     if (!profile_class_is_gamepad(cod)) {
-        log_line("inquiry: %s class %06x is not a gamepad, ignored", addr_str(rec), (unsigned)cod);
+        log_line("inquiry: not a gamepad, ignored");
         return;
     }
     if (eir_device_id(eir, eir_len, &vid, &pid) && model_is_dualsense(vid, pid)) {
@@ -1580,7 +1598,7 @@ static void on_found(host_t *h, const unsigned char *rec, const unsigned char *e
         if (memcmp(last, rec, 6) != 0 || now_ms() - last_at > 30000) {
             memcpy(last, rec, 6);
             last_at = now_ms();
-            log_line("inquiry: %s is a DualSense (%04x:%04x), left alone", addr_str(rec), vid, pid);
+            log_line("inquiry: DualSense left alone");
         }
         /* Remember the identity for this host session, including later replies
          * without EIR. Never persist this learned list to ban.txt. */
@@ -1609,8 +1627,7 @@ static void on_found(host_t *h, const unsigned char *rec, const unsigned char *e
         return;
     }
     if (h->defer_at && memcmp(h->defer_rec, rec, 6) == 0) h->defer_at = 0;
-    log_line("found gamepad %s (class %06x) after %ld ms of search", addr_str(rec), (unsigned)cod,
-             now_ms() - h->search_started);
+    log_line("found gamepad after %ld ms of search", now_ms() - h->search_started);
     pair_with(h, prepare_pair(h, rec));
     {
         link_t *nl = link_by_addr(h, rec);
@@ -1646,9 +1663,10 @@ static void trace_linking(host_t *h, const unsigned char *ev, int len)
         if (h->links[i].used && !h->links[i].ready) linking = 1;   /* pairing or reconnecting */
     if (!linking) return;
     budget--;
-    int visible = hci_diag_event(ev, len);
+    int visible = h->hci.framed_events ? hci_diag_event(ev, len) : 0;
     for (k = 0; k < visible && k < 12; k++)
         snprintf(hex + 3 * k, 4, "%02x ", ev[k]);
+    hex[3 * k] = 0;
     log_line("link event: %s(len %d)", hex, len);
 }
 
@@ -1694,19 +1712,18 @@ void on_event(host_t *h, const unsigned char *ev, int len)
 
     if (len < 2) return;
     if (g_tune.trace && ev[0] != 0x13)
-        log_hex("trace ev", 0, ev, len, hci_diag_event(ev, len));
+        log_hex("trace ev", 0, ev, len, h->hci.framed_events ? hci_diag_event(ev, len) : 0);
     if ((ev[0] == 0x02 || ev[0] == 0x22 || ev[0] == 0x2f) && !inquiry_valid(ev, len)) {
         h->bad_inquiry++;
         if (h->bad_inquiry <= 5 || (h->bad_inquiry & (h->bad_inquiry - 1)) == 0)
-            log_line("inquiry: malformed result ignored (event %#x, bytes %d, total %u)",
-                     ev[0], len, h->bad_inquiry);
+            log_line("inquiry: malformed result ignored (bytes %d, total %u)", len, h->bad_inquiry);
         return;
     }
     trace_linking(h, ev, len);
     switch (ev[0]) {
     case 0x01:  /* Inquiry Complete */
         if (!h->inquiring || len != 3 || ev[1] != 1) break;
-        log_line("inquiry: finished (status %#04x)", ev[2]);
+        log_line("inquiry: finished");
         /* Something is always in range (at home, a TV at least): a whole
          * round with nothing heard means the radio is busy elsewhere. The
          * page scan is looked at again at once instead of in a few seconds. */
@@ -1758,8 +1775,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
                 if (memcmp(last, ev + 2, 6) != 0 || now_ms() - last_at > 30000) {
                     memcpy(last, ev + 2, 6);
                     last_at = now_ms();
-                    log_line("incoming connection from %s (class %02x%02x%02x): not ours, left to the system",
-                             addr_str(ev + 2), ev[10], ev[9], ev[8]);
+                    log_line("incoming connection: not ours, left to the system");
                 }
                 /* A pause cannot return this event. Admit it only when no
                  * own link, search, saved-pad grace or result needs reads. */
@@ -1804,7 +1820,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
     case 0x03:  /* Connection Complete: status, handle, addr, type, enc */
         if (len < 13 || !(l = link_by_addr(h, ev + 5)) || l->connected) break;
         if (ev[2] != 0) {
-            log_line("pad %s: connection failed (status %#04x)", addr_str(l->addr), ev[2]);
+            log_line("pad %s: connection failed", addr_str(l->addr));
             /* A pad found in this search that did not answer the page is not
              * given up on: it is called again, up to REPAGE_TRIES more times,
              * and the search is held open meanwhile. Found late and called
@@ -1829,7 +1845,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         l->handle = le16(ev + 3) & 0x0FFF;
         l->t_conn = now_ms();
         l->last_acl = l->t_conn;
-        log_line("pad %s: connected, handle %#05x", addr_str(l->addr), l->handle);
+        log_line("pad %s: connected", addr_str(l->addr));
         break;
 
     case 0x05:  /* Disconnection Complete: status, handle, reason */
@@ -1840,7 +1856,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
             retire_local(h, l);
             break;
         }
-        log_line("pad %s: disconnected (reason %#04x)", addr_str(l->addr), ev[5]);
+        log_line("pad %s: disconnected", addr_str(l->addr));
         finish_link(h, l, DROP_CONFIRMED);
         break;
 
@@ -1853,7 +1869,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
             l->t_auth_ok = now_ms();
             break;
         }
-        log_line("pad %s: authentication failed (status %#04x)", addr_str(l->addr), ev[2]);
+        log_line("pad %s: authentication failed", addr_str(l->addr));
         if (l->pin_zero) {
             /* "0000" refused: its next try gets our address, as Wii pads want. */
             memcpy(h->pin_addr, l->addr, 6);
@@ -1918,7 +1934,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         if (len >= 6 && le16(ev + 4) == 0x2025 && ev[2] != 0) h->le_pk_pending = 0;
         if (len == 6 && ev[1] == 4 &&
             inquiry_status_owned(h->inquiring == INQUIRY_PENDING, le16(ev + 4))) {
-            log_line("inquiry: controller answered status %#04x", ev[2]);
+            log_line("inquiry: controller answered");
             if (ev[2] == 0x0C) {
                 /* Keep the existing wait, but a refused search is not ours to cancel. */
                 h->inquiring = INQUIRY_BUSY;
@@ -1963,7 +1979,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
                         memcpy(h->collision_addr, l->addr, 6);
                         h->collision_blocked = 1;
                     }
-                    log_line("pad %s: connection refused (status %#04x)", addr_str(l->addr), ev[2]);
+                    log_line("pad %s: connection refused", addr_str(l->addr));
                     link_free(h, l);
                 }
             }
@@ -2115,7 +2131,7 @@ void link_step(host_t *h, link_t *l, long now)
     if (!l->auth_ok) {
         if (auth == AUTH_SEND) {
             put16(p, l->handle);
-            switch (submit_cmd(h, OP_AUTH_REQUESTED, p, 2)) {
+            switch (submit_cmd(h, OP_AUTH_REQUESTED, p, 2, NULL)) {
             case SUBMITTED: l->auth_sent = 1; break;
             case UNCERTAIN: l->auth_retry_at = -1; break;
             case NOT_SENT:
@@ -2291,8 +2307,8 @@ static void page_scan_for_pairing(host_t *h)
     h->ps_set_win = g_tune.ps_win;
     h->ps_lightened++;
     if (h->ps_lightened <= 5 || (h->ps_lightened & (h->ps_lightened - 1)) == 0)
-        log_line("radio: the system listens for calls %u slots of every %u; lightened to %u of %u while pairing (%d)",
-                 win, iv, g_tune.ps_win, g_tune.ps_iv, h->ps_lightened);
+        log_line("radio: page scan lightened to %u of %u while pairing (%d)",
+                 g_tune.ps_win, g_tune.ps_iv, h->ps_lightened);
 }
 
 /* Puts back the system's page scan, unless the system changed it meanwhile. */
@@ -2320,7 +2336,7 @@ static void page_scan_restore(host_t *h)
     p[2] = (unsigned char)h->ps_orig_win;
     p[3] = (unsigned char)(h->ps_orig_win >> 8);
     if (hci_sync(h, OP_WRITE_PAGE_SCAN_ACT, p, 4)) {
-        log_line("radio: the system's page scan put back (%u of %u)", h->ps_orig_win, h->ps_orig_iv);
+        log_line("radio: the system's page scan put back");
         h->ps_saved = 0;
     } else if (++h->ps_restore_tries >= 5) {
         log_line("radio: the system's page scan could not be put back; left light");
@@ -2720,7 +2736,7 @@ static int setup(host_t *h)
     if (!hci_sync(h, OP_READ_BUFFER_SIZE, NULL, 0) || h->cc_len < 13) return 0;
     h->acl_mtu = le16(h->cc + 6);
     h->br.credits = h->br.max = (int)le16(h->cc + 9);
-    log_line("controller: %d ACL buffers of %u bytes", h->br.max, h->acl_mtu);
+    log_line("controller: ACL buffer size read");
 
     if (!g_tune.mask_conn) mask[0] = 0xFF;
     if (!hci_sync(h, OP_SET_EVENT_MASK, mask, 8)) return 0;
@@ -2738,12 +2754,11 @@ static int setup(host_t *h)
         scan[0] = (unsigned char)(h->scan_orig | 0x02);
         if (!hci_sync(h, OP_WRITE_SCAN_ENABLE, scan, 1)) return 0;
         h->scan_set = scan[0];
-        log_line("controller: page scan turned on (was %#x)", h->scan_orig);
+        log_line("controller: page scan turned on");
     }
 
     if (hci_sync(h, OP_READ_BD_ADDR, NULL, 0) && h->cc_len >= 12) memcpy(h->bdaddr, h->cc + 6, 6);
     if (!host_running(h)) return 0;
-    log_line("controller address %s", addr_str(h->bdaddr));
     le_setup(h);
     return host_running(h);
 }
@@ -2888,6 +2903,18 @@ int host_tune_json(char *out, int n)
                     g_tune.idle_reads, g_tune.ev_len);
 }
 
+int dialog_reply(const host_t *h, unsigned op, unsigned char *reply)
+{
+    if (!h->hci.framed_events) {
+        log_line("dialog: reply received (unverified framing, bytes omitted)");
+        return 0;
+    }
+    int len = h->cc_len - 5;
+    memcpy(reply, h->cc + 5, (size_t)len);
+    log_hex("dialog: reply", op, reply, len, len);
+    return len;
+}
+
 int host_raw_cmd(host_t *h, unsigned op, const unsigned char *p, int plen, unsigned char *reply, int *rlen)
 {
     long deadline = radio_event_deadline(RADIO_WINDOW_RAW, now_ms(), 0);
@@ -2909,9 +2936,7 @@ int host_raw_cmd(host_t *h, unsigned op, const unsigned char *p, int plen, unsig
         log_line("dialog: command %04x: no Command Complete (see the log for a Command Status)", op);
         goto failed;
     }
-    *rlen = h->cc_len - 5;
-    memcpy(reply, h->cc + 5, (size_t)*rlen);
-    log_hex("dialog: reply", op, reply, *rlen, *rlen);
+    *rlen = dialog_reply(h, op, reply);
     h->reply_waits--;
     h->reply_until = enclosing;
     apply_read_plan(h);

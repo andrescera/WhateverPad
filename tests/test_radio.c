@@ -3,11 +3,15 @@
 #include "../src/ps5_power.h"
 #include "../src/host_int.h"
 #include "../src/log.h"
+#include "../src/evstream.h"
+#include "../src/hci_diag.h"
 #include "../src/util.h"
 
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int g_fail, g_checks;
 #define CHECK(c) do { g_checks++; if (!(c)) { printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); g_fail++; } } while (0)
@@ -35,6 +39,7 @@ static void test_key_trace(void)
     unsigned long from = log_seq();
     memset(ev+8, 0xed, 16);
     memset(params+12, 0xed, 16);
+    h.hci.framed_events = 1; /* D: explicit whole-event input, not a USB stream */
     h.links[0].used = 1;
     g_tune.trace = 1;
     on_event(&h, ev, sizeof ev);
@@ -114,6 +119,110 @@ static void inquiry_ownership_table(void)
 
 static long tick;
 static long test_time(void) { return tick; }
+
+static void fragment_output(void *ctx, const uint8_t *ev, int len)
+{
+    host_t *h = ctx;
+    hci_diag_sample sample;
+    char hex[3 * 24 + 1];
+    hci_diag_capture(&sample, HCI_DIAG_EVENT, ev, len);
+    hci_diag_format(hex, &sample);
+    CHECK(!strstr(hex, "b1 "));
+    CHECK(host_dispatch(h, DISPATCH_EVENT, ev, len));
+}
+
+static void test_orphan_key_fragment(void)
+{
+    /* D: reviewer marker, not a capture. The last nine bytes happen to
+     * look like Command Complete. F: production stream timeout and log. */
+    const unsigned char packet[] = {0x18,23,1,2,3,4,5,6,
+        0xa1,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8,0x0e,7,1,0xb1,0xb2,0xb3,0xb4,0xb5,4};
+    int old_trace = g_tune.trace;
+    for (int missing = 0; missing <= 1; missing++) {
+        for (int trace = 0; trace <= 1; trace++) {
+            evstream s;
+            host_t h = {0};
+            unsigned char reply[16] = {0};
+            char path[] = "/tmp/whateverpad-fragment-XXXXXX", text[1024];
+            int fd = mkstemp(path);
+            CHECK(fd >= 0);
+            if (fd < 0) continue;
+            close(fd);
+            CHECK(log_open(path));
+            unsigned long from = log_seq();
+            h.links[0].used = 1;
+            g_tune.trace = trace;
+            evstream_init(&s);
+            if (!missing) evstream_feed(&s, packet, 16, 1000, fragment_output, &h);
+            evstream_feed(&s, packet+16, 9, 1101, fragment_output, &h);
+            CHECK(s.dropped == (unsigned)!missing);
+            CHECK(h.cc_len == 9 && !memcmp(h.cc, packet+16, 9));
+            log_since(from, text, sizeof text);
+            CHECK(!strstr(text, "b1 "));
+            if (h.cc_len == 9) CHECK(dialog_reply(&h, h.cc_op, reply) == 0 && !reply[0]);
+            log_since(from, text, sizeof text);
+            CHECK(!strstr(text, "b3 "));
+            log_close();
+            FILE *f = fopen(path, "rb");
+            CHECK(f != NULL);
+            if (f) {
+                size_t n = fread(text, 1, sizeof text - 1, f);
+                text[n] = 0;
+                CHECK(!strstr(text, "b1 ") && !strstr(text, "b3 "));
+                fclose(f);
+            }
+            CHECK(remove(path) == 0);
+        }
+    }
+    g_tune.trace = old_trace;
+}
+
+typedef struct { int pair, latch; long now; } final_change;
+
+static void test_fragment_discovery_echo(void)
+{
+    /* D: a missing eight-byte prefix leaves 16 synthetic key bytes and
+     * the key type. This tail parses as an inquiry result. F: stop before I/O. */
+    const unsigned char tail[] = {0x22,15,1,0xb1,0xb2,0xb3,0xb4,0xb5,0xb6,2,0,8,5,0,0,0,4};
+    int calls = 0;
+    host_t h = { .pair_until=LONG_MAX, .ev={.running=stop_before_transport,.ud=&calls} };
+    evstream s;
+    char text[1024];
+    unsigned long from = log_seq();
+    evstream_init(&s);
+    evstream_feed(&s, tail, sizeof tail, 1000, fragment_output, &h);
+    CHECK(!memcmp(h.last_call, tail+3, 14));
+    log_since(from, text, sizeof text);
+    CHECK(!strstr(text, "B6:B5") && !strstr(text, "b1 b2"));
+}
+
+static int latch_before_send(void *ud)
+{
+    final_change *change = ud;
+    tick = change->now;
+    change->pair = change->latch;
+    return 1;
+}
+
+static void test_final_page_admission(const host_t *confirmed)
+{
+    /* S: retry fixture above. D: change visible only inside the last
+     * running callback after allocation. No command transport installed. */
+    for (int edge = 0; edge < 3; edge++) {
+        host_t h = *confirmed;
+        tick = h.pair_until - 1;
+        final_change change = { .latch=edge == 1, .now=tick + (edge == 2) };
+        h.ev.pair_request = &change.pair;
+        link_t *page = take_repage(&h, tick);
+        CHECK(page && !h.fresh.due && !change.pair);
+        h.ev.running = latch_before_send;
+        h.ev.ud = &change;
+        CHECK(command_admitted(&h, NULL, page) == (edge == 0));
+        CHECK(db_find(&h, h.last_call) && !take_repage(&h, tick));
+        link_t ordinary = { .pairing=1 };
+        CHECK(command_admitted(&h, NULL, &ordinary));
+    }
+}
 
 static void cancelled_drops(const host_t *pending, const unsigned char *complete)
 {
@@ -265,6 +374,7 @@ static void fresh_key_retry(void)
     h.ev.running = NULL;
     CHECK(h.fresh.confirmed && !take_repage(&h, 31780350)); /* D: 1 ms early */
     cancelled_pages(&h);
+    test_final_page_admission(&h);
     tick = 31780352;
     l = take_repage(&h, tick);
     CHECK(l && l->pairing && db_find(&h, call) && db_find(&h, call)->key[0] == 1);
@@ -948,6 +1058,8 @@ static void idle_read_cap(void)
 
 int main(void)
 {
+    test_orphan_key_fragment();
+    test_fragment_discovery_echo();
     test_key_trace();
     fresh_key_retry();
     opening_stop_table();

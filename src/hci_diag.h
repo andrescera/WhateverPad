@@ -10,6 +10,7 @@ typedef enum { HCI_DIAG_COMMAND, HCI_DIAG_EVENT } hci_diag_kind;
 typedef struct {
     unsigned char bytes[24];
     int len;
+    hci_diag_kind kind;
 } hci_diag_sample;
 
 /* Retain only the prefix before the first key, even for a short packet.
@@ -41,17 +42,23 @@ static inline int hci_diag_event(const unsigned char *ev, int len)
 static inline void hci_diag_capture(hci_diag_sample *sample, hci_diag_kind kind,
                                     const unsigned char *packet, int len)
 {
+    /* Even a plausible header can be the tail of a lost event. Retain
+     * the diagnostic width but no incoming bytes from the shared stream. */
+    sample->kind = kind;
     if (kind == HCI_DIAG_EVENT) len = hci_diag_event(packet, len);
     else if (len >= 3) len = 3 + hci_diag_params(le16(packet), len - 3);
     sample->len = len > 24 ? 24 : len > 0 ? len : 0;
-    if (sample->len) memcpy(sample->bytes, packet, (size_t)sample->len);
+    if (kind == HCI_DIAG_COMMAND && sample->len)
+        memcpy(sample->bytes, packet, (size_t)sample->len);
 }
 
 static inline void hci_diag_format(char hex[3 * 24 + 1], const hci_diag_sample *sample)
 {
     hex[0] = 0;
-    for (int k = 0; k < sample->len; k++)
-        snprintf(hex + 3 * k, 4, "%02x ", sample->bytes[k]);
+    for (int k = 0; k < sample->len; k++) {
+        if (sample->kind == HCI_DIAG_EVENT) memcpy(hex + 3 * k, "-- ", 4);
+        else snprintf(hex + 3 * k, 4, "%02x ", sample->bytes[k]);
+    }
 }
 
 #endif

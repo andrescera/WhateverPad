@@ -20,6 +20,7 @@ typedef struct {
 
 typedef struct {
     unsigned long search, last_link, revision;
+    unsigned long prepared; /* retry slot generation, zero before allocation */
     int running, blocked, occupied;
 } fresh_context;
 

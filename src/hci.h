@@ -50,6 +50,8 @@ typedef struct hci_ops {
 typedef struct {
     const hci_ops *ops;
     void *ctx;
+    /* Diagnostics only. A shared byte stream cannot attest event boundaries. */
+    int framed_events;
 } hci_t;
 
 #endif

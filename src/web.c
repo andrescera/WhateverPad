@@ -284,8 +284,8 @@ static int hexval(int c)
            c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
 }
 
-/* Dialog mode: one HCI command, /api/hci?op=0C1B&p=0008 (hex). The reply's
- * return parameters come back as hex; anything else shows in the log. */
+/* Dialog mode: one HCI command, /api/hci?op=0C1B&p=0008 (hex).
+ * A shared stream reports completion with an empty reply, never raw bytes. */
 static void api_hci(host_t *h, int fd, const char *args)
 {
     unsigned char p[255], reply[300];

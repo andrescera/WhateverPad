@@ -95,7 +95,7 @@ int  host_tune_set(host_t *h, const char *name, long value);
 /* The settings, as JSON. */
 int  host_tune_json(char *out, int n);
 /* Sends one HCI command (never a Reset) and waits up to 2 s for its Command
- * Complete: returns 1 and its return parameters (status first) in reply. */
+ * Complete: returns 1. Reply bytes are omitted on shared streams (rlen=0). */
 int  host_raw_cmd(host_t *h, unsigned op, const unsigned char *p, int plen, unsigned char *reply, int *rlen);
 
 #endif

@@ -34,10 +34,15 @@ drop_action disconnect_outcome(long now, long deadline, int status)
 
 fresh_action fresh_retry_action(fresh_retry r, fresh_context c, long now)
 {
-    if (!r.due || !c.running || c.blocked || now >= r.expires ||
-        r.search != c.search || r.link != c.last_link ||
+    if (!c.running || c.blocked || now >= r.expires || r.search != c.search ||
         !r.revision || r.revision != c.revision) return FRESH_CANCEL;
-    if (now < r.due) return FRESH_WAIT;
+    if (c.prepared) {
+        /* The timer was consumed when we allocated the retry slot. */
+        if (r.due || c.prepared != c.last_link) return FRESH_CANCEL;
+    } else {
+        if (!r.due || r.link != c.last_link) return FRESH_CANCEL;
+        if (now < r.due) return FRESH_WAIT;
+    }
     return r.confirmed && !c.occupied ? FRESH_PAGE : FRESH_CANCEL;
 }
 
