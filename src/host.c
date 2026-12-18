@@ -80,8 +80,14 @@ static radio_reads_out read_plan(const host_t *h, long now)
     return radio_reads_decide(in);
 }
 
+int host_running(const host_t *h)
+{
+    return !h->ev.running || h->ev.running(h->ev.ud);
+}
+
 static int apply_read_plan(host_t *h)
 {
+    if (!host_running(h)) return 0;
     radio_reads_in in = read_windows(h, now_ms());
     radio_reads_out plan = radio_reads_decide(in);
     long until = in.own_until;
@@ -144,7 +150,7 @@ int send_cmd(host_t *h, unsigned op, const void *p, int len)
         if (op == OP_LINK_KEY_REPLY && k >= 22) memset(c + 6, 0, 16);   /* never a key in the log */
         log_hex("trace cmd", op, c, len);
     }
-    ok = h->hci.ops->cmd(h->hci.ctx, op, p, len);
+    ok = host_running(h) && h->hci.ops->cmd(h->hci.ctx, op, p, len);
     if (!ok) {
         h->command_until = previous;
         if (result_link) result_link->result_until = previous_result;
@@ -403,7 +409,7 @@ int l2_send(host_t *h, link_t *l, unsigned cid, const unsigned char *d, int len)
     put16(pkt + 4, (unsigned)len);
     put16(pkt + 6, cid);
     memcpy(pkt + 8, d, (size_t)len);
-    if (!h->hci.ops->acl_send(h->hci.ctx, pkt, 8 + len, &submitted)) return 0;
+    if (!host_running(h) || !h->hci.ops->acl_send(h->hci.ctx, pkt, 8 + len, &submitted)) return 0;
     h->output_until = radio_event_deadline(RADIO_WINDOW_OUTPUT, submitted, 0);
 
     pool->credits--;
@@ -2020,21 +2026,27 @@ static void link_step(host_t *h, link_t *l, long now)
 
 /* ---- pumping ---------------------------------------------------------------- */
 
-static void pump(host_t *h, int timeout_ms)
+static int pump(host_t *h, int timeout_ms)
 {
     unsigned char buf[HCI_PKT_MAX];
     int n;
 
     apply_read_plan(h);
+    if (!host_running(h)) return 0;
     if (h->hci.ops->pump(h->hci.ctx, timeout_ms) < 0) h->dead = 1;
+    if (!host_running(h)) return 0;
     if (h->ev.idle) h->ev.idle(h->ev.ud);
+    if (!host_running(h)) return 0;
     while ((n = h->hci.ops->next_event(h->hci.ctx, buf, (int)sizeof buf)) > 0) {
+        if (!host_running(h)) return 0;
         on_event(h, buf, n);
     }
     while ((n = h->hci.ops->next_acl(h->hci.ctx, buf, (int)sizeof buf)) > 0) {
+        if (!host_running(h)) return 0;
         on_acl(h, buf, n);
     }
     apply_read_plan(h);
+    return host_running(h);
 }
 
 static void start_inquiry(host_t *h)
@@ -2189,7 +2201,7 @@ void host_poll(host_t *h, int timeout_ms)
 
     if (!h) return;                     /* no Bluetooth: nothing to do */
 
-    pump(h, timeout_ms);
+    if (!pump(h, timeout_ms)) return;
     now = now_ms();
     /* First of all, so that what follows sees any event its replies brought. */
     if (!h->dead && !yielding(h, now)) {
@@ -2202,6 +2214,7 @@ void host_poll(host_t *h, int timeout_ms)
             h->ps_check_at = 0;
             if (h->ps_saved) page_scan_restore(h);
         }
+        if (!host_running(h)) return;
         now = now_ms();
         if (h->check_out && now - h->check_at >= 2000) {
             link_t *l = link_by_handle(h, h->check_handle);
@@ -2295,6 +2308,7 @@ int host_pair(host_t *h, int seconds)
 {
     long now = now_ms();
 
+    if (!host_running(h)) return 0;
     /* A fresh request or cancellation must not inherit an old candidate. */
     h->defer_at = 0;
     h->collision_blocked = 0;
@@ -2459,7 +2473,7 @@ int hci_sync(host_t *h, unsigned op, const void *p, int plen)
     int attempt, ok = 0;
     long enclosing = h->reply_until;
 
-    if (h->dead || h->closing || yielding(h, now_ms())) return 0;
+    if (!host_running(h) || h->dead || h->closing || yielding(h, now_ms())) return 0;
     h->reply_waits++;
     for (attempt = 1; attempt <= 3; attempt++) {
         long deadline = radio_event_deadline(RADIO_WINDOW_SYNC, now_ms(), attempt);
@@ -2467,7 +2481,9 @@ int hci_sync(host_t *h, unsigned op, const void *p, int plen)
         h->reply_until = deadline > enclosing ? deadline : enclosing;
         h->cc_op = 0;
         if (!send_cmd(h, op, p, plen)) goto done;
-        while (h->cc_op != op && now_ms() < deadline) pump(h, 20);
+        while (h->cc_op != op && now_ms() < deadline)
+            if (!pump(h, 20)) goto done;
+        if (!host_running(h)) goto done;
         if (h->cc_op == op) {
             ok = h->cc_len > 5 && h->cc[5] == 0;
             goto done;
@@ -2521,6 +2537,7 @@ static int setup(host_t *h)
     if (g_tune.mask_conn)
         log_line("controller: calls to the console left to the system (event mask without Connection Request)");
     if (!hci_sync(h, OP_READ_SSP_MODE, NULL, 0) || h->cc_len < 7 || h->cc[6] != 1) {
+        if (!host_running(h)) return 0;
         if (!hci_sync(h, OP_WRITE_SSP_MODE, one, 1)) return 0;
         log_line("controller: Simple Pairing turned on");
     }
@@ -2534,16 +2551,20 @@ static int setup(host_t *h)
     }
 
     if (hci_sync(h, OP_READ_BD_ADDR, NULL, 0) && h->cc_len >= 12) memcpy(h->bdaddr, h->cc + 6, 6);
+    if (!host_running(h)) return 0;
     log_line("controller address %s", addr_str(h->bdaddr));
     le_setup(h);
-    return 1;
+    return host_running(h);
 }
 
 host_t *host_open(hci_t hci, const char *db_path, const host_events *ev)
 {
     host_t *h = calloc(1, sizeof *h);
 
-    if (!h) return NULL;
+    if (!h) {
+        hci.ops->close(hci.ctx);
+        return NULL;
+    }
     h->hci = hci;
     if (ev) h->ev = *ev;
     snprintf(h->db_path, sizeof h->db_path, "%s", db_path);
@@ -2560,9 +2581,12 @@ host_t *host_open(hci_t hci, const char *db_path, const host_events *ev)
     db_load(h);
     ban_load(h);
     h->opening = 1;
-    if (!setup(h)) {
-        h->opening = 0;
-        free(h);
+    if (!host_running(h) || !setup(h)) {
+        if (!host_running(h)) host_close(h);
+        else {
+            hci.ops->close(hci.ctx);
+            free(h);
+        }
         return NULL;
     }
     /* An earlier run that was cut off may have left a search going on the
@@ -2571,6 +2595,10 @@ host_t *host_open(hci_t hci, const char *db_path, const host_events *ev)
     send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
     h->opening = 0;
     apply_read_plan(h);
+    if (!host_running(h)) {
+        host_close(h);
+        return NULL;
+    }
     return h;
 }
 
@@ -2596,7 +2624,7 @@ void host_close(host_t *h)
     in.ps_saved = h->ps_saved;
     in.ps_orig_iv = h->ps_orig_iv;
     in.ps_orig_win = h->ps_orig_win;
-    in.mask_conn = g_tune.mask_conn;
+    in.mask_conn = h->mask_set && g_tune.mask_conn;
     n = radio_goodbye(&in, cmds, RADIO_CMD_MAX);
     for (i = 0; i < n && now_ms() < deadline; i++) {
         int ok;
@@ -2668,7 +2696,7 @@ int host_raw_cmd(host_t *h, unsigned op, const unsigned char *p, int plen, unsig
     long enclosing;
 
     *rlen = 0;
-    if (!h || h->dead || h->closing || yielding(h, now_ms()) ||
+    if (!h || !host_running(h) || h->dead || h->closing || yielding(h, now_ms()) ||
         op == 0x0C03 || plen < 0 || plen > 255) return 0;     /* never a Reset */
     enclosing = h->reply_until;
     h->reply_until = deadline > enclosing ? deadline : enclosing;
@@ -2676,7 +2704,9 @@ int host_raw_cmd(host_t *h, unsigned op, const unsigned char *p, int plen, unsig
     log_hex("dialog: command", op, p, plen);
     h->cc_op = 0;
     if (!send_cmd(h, op, p, plen)) goto failed;
-    while (h->cc_op != op && now_ms() < deadline) pump(h, 20);
+    while (h->cc_op != op && now_ms() < deadline)
+        if (!pump(h, 20)) goto failed;
+    if (!host_running(h)) goto failed;
     if (h->cc_op != op || h->cc_len < 6) {
         log_line("dialog: command %04x: no Command Complete (see the log for a Command Status)", op);
         goto failed;

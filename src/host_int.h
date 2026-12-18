@@ -351,6 +351,7 @@ extern tune_t g_tune;
 
 const char *addr_str(const unsigned char *a);
 int  send_cmd(host_t *h, unsigned op, const void *p, int len);
+int  host_running(const host_t *h);
 int  hci_sync(host_t *h, unsigned op, const void *p, int plen);
 int  slot_of(host_t *h, const link_t *l);
 link_t *link_by_addr(host_t *h, const unsigned char *a);

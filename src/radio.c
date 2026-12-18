@@ -1,4 +1,16 @@
 #include "radio.h"
+#include "ps5_power.h"
+
+int may_continue(int stop, int web_stop, int power)
+{
+    return !stop && !web_stop && power != POWER_GOING_TO_REST && power != POWER_IN_REST;
+}
+
+open_action opening_result(int running, int opened)
+{
+    if (!running) return opened ? OPEN_RELEASE : OPEN_ABORT;
+    return opened ? OPEN_PUBLISH : OPEN_RETRY;
+}
 
 long radio_event_deadline(radio_window_kind kind, long started, int attempt)
 {

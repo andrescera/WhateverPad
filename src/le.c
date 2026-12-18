@@ -173,6 +173,7 @@ void le_setup(host_t *h)
     static const uint8_t scan[7] = { 0x01, 0x60, 0x00, 0x60, 0x00, 0x00, 0x00 };
 
     if (!hci_sync(h, OP_LE_SET_EVENT_MASK, mask, 8)) {
+        if (!host_running(h)) return;
         log_line("le: the controller does not do LE");
         h->le_ok = 0;
         return;
@@ -185,7 +186,9 @@ void le_setup(host_t *h)
         h->lep.credits = h->lep.max = h->cc[8];
         log_line("le: %d LE buffers of %u bytes", h->lep.max, h->le_mtu);
     }
+    if (!host_running(h)) return;
     hci_sync(h, OP_LE_SET_SCAN_PARAMS, scan, 7);
+    if (!host_running(h)) return;
     /* Answered by an LE event; without it, pairing falls back to legacy. */
     h->le_pk_pending = 1;
     h->local_key_until = radio_event_deadline(RADIO_WINDOW_LOCAL_KEY, now_ms(), 0);

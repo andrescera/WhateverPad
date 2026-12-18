@@ -1,5 +1,6 @@
 /* Goodbye commands from the console's handle and page-scan activity values. */
 #include "../src/radio.h"
+#include "../src/ps5_power.h"
 #include "../src/host_int.h"
 #include "../src/util.h"
 
@@ -9,6 +10,40 @@
 
 static int g_fail, g_checks;
 #define CHECK(c) do { g_checks++; if (!(c)) { printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); g_fail++; } } while (0)
+
+static int stop_requested(void *ud)
+{
+    (void)ud;
+    return 0;
+}
+
+static void opening_stop_table(void)
+{
+    host_t h = { .ev.running = stop_requested };
+    unsigned char reply[16];
+    int len = 1;
+    /* D: Stop at wait, retry, optional setup, publication or Pair. */
+    puts("C03: opening cancellation");
+    CHECK(may_continue(0, 0, POWER_UNKNOWN));
+    CHECK(may_continue(0, 0, POWER_WORKING));
+    CHECK(!may_continue(1, 0, POWER_WORKING));
+    CHECK(!may_continue(0, 1, POWER_UNKNOWN));
+    CHECK(!may_continue(0, 0, POWER_GOING_TO_REST));
+    CHECK(!may_continue(0, 0, POWER_IN_REST));
+    /* D: no transport installed: cancellation must precede any use. */
+    h.cc_op = OP_READ_BUFFER_SIZE;
+    host_poll(&h, 0);
+    CHECK(!hci_sync(&h, OP_READ_BUFFER_SIZE, NULL, 0));
+    CHECK(!send_cmd(&h, OP_INQUIRY_CANCEL, NULL, 0));
+    CHECK(!host_raw_cmd(&h, OP_READ_BUFFER_SIZE, NULL, 0, reply, &len) && len == 0);
+    le_setup(&h);
+    CHECK(!h.le_pk_pending && !h.reply_waits);
+    CHECK(!host_pair(&h, 60) && !h.pair_until);
+    CHECK(opening_result(host_running(&h), 1) == OPEN_RELEASE);
+    CHECK(opening_result(host_running(&h), 0) == OPEN_ABORT);
+    CHECK(opening_result(1, 0) == OPEN_RETRY);
+    CHECK(opening_result(1, 1) == OPEN_PUBLISH);
+}
 
 static void lifecycle_table(void)
 {
@@ -455,6 +490,7 @@ static void idle_read_cap(void)
 
 int main(void)
 {
+    opening_stop_table();
     lifecycle_table();
     link_check_table();
     rssi_reply_table();
