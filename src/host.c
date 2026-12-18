@@ -2081,6 +2081,26 @@ void link_step(host_t *h, link_t *l, long now)
 
 /* ---- pumping ---------------------------------------------------------------- */
 
+/* Idle can observe Stop even when a successful reply is already queued.
+ * Check again for each packet: a signal can arrive during the drain. */
+int host_dispatch(host_t *h, dispatch_kind kind, const unsigned char *buf, int len)
+{
+    switch (kind) {
+    case DISPATCH_IDLE:
+        if (h->ev.idle) h->ev.idle(h->ev.ud);
+        return host_running(h);
+    case DISPATCH_EVENT:
+        if (!host_running(h)) return 0;
+        on_event(h, buf, len);
+        return 1;
+    case DISPATCH_ACL:
+        if (!host_running(h)) return 0;
+        on_acl(h, buf, len);
+        return 1;
+    }
+    return 0;
+}
+
 static int pump(host_t *h, int timeout_ms)
 {
     unsigned char buf[HCI_PKT_MAX];
@@ -2090,15 +2110,12 @@ static int pump(host_t *h, int timeout_ms)
     if (!host_running(h)) return 0;
     if (h->hci.ops->pump(h->hci.ctx, timeout_ms) < 0) h->dead = 1;
     if (!host_running(h)) return 0;
-    if (h->ev.idle) h->ev.idle(h->ev.ud);
-    if (!host_running(h)) return 0;
+    if (!host_dispatch(h, DISPATCH_IDLE, NULL, 0)) return 0;
     while ((n = h->hci.ops->next_event(h->hci.ctx, buf, (int)sizeof buf)) > 0) {
-        if (!host_running(h)) return 0;
-        on_event(h, buf, n);
+        if (!host_dispatch(h, DISPATCH_EVENT, buf, n)) return 0;
     }
     while ((n = h->hci.ops->next_acl(h->hci.ctx, buf, (int)sizeof buf)) > 0) {
-        if (!host_running(h)) return 0;
-        on_acl(h, buf, n);
+        if (!host_dispatch(h, DISPATCH_ACL, buf, n)) return 0;
     }
     apply_read_plan(h);
     return host_running(h);

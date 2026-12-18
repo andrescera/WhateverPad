@@ -87,6 +87,66 @@ static void inquiry_ownership_table(void)
 static long tick;
 static long test_time(void) { return tick; }
 
+typedef struct {
+    int request_stop, stopped, calls;
+} idle_cutover;
+
+static void opening_idle(void *ud)
+{
+    idle_cutover *cut = ud;
+    cut->calls++;
+    cut->stopped = cut->request_stop;
+}
+
+static int opening_running(void *ud)
+{
+    idle_cutover *cut = ud;
+    return !cut->stopped;
+}
+
+static void stop_during_first_wait(void)
+{
+    /* D: TRYING, first Read Buffer Size wait, successful reply queued
+     * before idle. No transport: exercise the pump's actual dispatch steps. */
+    const unsigned char success[] = { 0x0e, 11, 1, 5, 0x10, 0, 64, 0, 0, 4, 0, 0, 0 };
+    const unsigned char acl[] = { 2, 0x20, 4, 0, 0, 0, 0, 0 };
+    ph_clock_hook = test_time;
+    tick = 1000;
+    for (int stop = 0; stop <= 1; stop++) {
+        idle_cutover cut = { .request_stop = stop };
+        host_t h = { .opening = 1, .reply_waits = 1, .reply_until = 2000,
+                     .ev = { .ud = &cut, .idle = opening_idle, .running = opening_running } };
+        CHECK(host_running(&h));
+        int proceed = host_dispatch(&h, DISPATCH_IDLE, NULL, 0);
+        CHECK(cut.calls == 1 && proceed == !stop);
+        /* Offer the queued packet even across a veto to check the second
+         * admission boundary independently of the first. */
+        int dispatched = host_dispatch(&h, DISPATCH_EVENT, success, sizeof success);
+        CHECK(dispatched == !stop);
+        open_action action = opening_result(host_running(&h), 1);
+        if (stop) {
+            CHECK(!h.cc_op && !h.cc_len);
+            CHECK(!host_dispatch(&h, DISPATCH_ACL, acl, sizeof acl));
+            CHECK(!send_cmd(&h, OP_SET_EVENT_MASK, NULL, 0));
+            CHECK(!host_pair(&h, 60) && !h.pair_until && !h.pair_pending_s);
+            CHECK(action == OPEN_RELEASE);
+            /* Once the partial host is released, the caller gets NULL. */
+            CHECK(opening_result(host_running(&h), 0) == OPEN_ABORT);
+        } else {
+            CHECK(h.cc_op == OP_READ_BUFFER_SIZE && h.cc_len == 13 && h.cc[5] == 0);
+            CHECK(host_running(&h) && action == OPEN_PUBLISH);
+            /* D: admit Pair during an empty yield, without starting I/O. */
+            h.opening = h.reply_waits = 0;
+            h.reply_until = 0;
+            h.yield_at = tick;
+            CHECK(host_pair(&h, 60) && h.pair_pending_s == 60);
+        }
+        printf("C03: first wait stop=%d dispatch=%d release=%d\n",
+               stop, dispatched, action == OPEN_RELEASE);
+    }
+    ph_clock_hook = NULL;
+}
+
 static void removed(void *ud, int slot)
 {
     CHECK(slot == 0);
@@ -665,6 +725,7 @@ int main(void)
 {
     opening_stop_table();
     inquiry_ownership_table();
+    stop_during_first_wait();
     disconnect_table();
     check_failure_table();
     setup_deadline_table();
