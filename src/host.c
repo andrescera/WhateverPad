@@ -69,6 +69,8 @@ static radio_reads_in read_windows(const host_t *h, long now)
         if (l->disconnect_until > until) until = l->disconnect_until;
         if (l->security_until > until) until = l->security_until;
         if (l->result_until > until) until = l->result_until;
+        if (l->connected && !l->ready && !l->disconnecting && until > l->t_conn + T_SETUP_TIMEOUT)
+            until = l->t_conn + T_SETUP_TIMEOUT;
         if (until > in.own_until) in.own_until = until;
     }
     return in;
@@ -118,7 +120,19 @@ static void log_hex(const char *what, unsigned op, const unsigned char *p, int l
     else log_line("%s: %s(len %d)", what, hex, len);
 }
 
-int send_cmd(host_t *h, unsigned op, const void *p, int len)
+static auth_action link_auth(const link_t *l, long now)
+{
+    return auth_due((auth_state){l->t_conn, l->auth_retry_at, l->ready, l->pairing, l->auth_sent}, now);
+}
+
+int setup_expired(const link_t *l, long now)
+{
+    return l->connected && !l->ready && link_auth(l, now) == AUTH_EXPIRED;
+}
+
+enum submission { NOT_SENT, SUBMITTED, UNCERTAIN };
+
+static enum submission submit_cmd(host_t *h, unsigned op, const void *p, int len)
 {
     long previous = h->command_until;
     int short_tail = !h->reply_waits && op != 0x1405 && op != OP_DISCONNECT && op != 0x2025;
@@ -127,7 +141,12 @@ int send_cmd(host_t *h, unsigned op, const void *p, int len)
         ((op == OP_AUTH_REQUESTED || op == OP_SET_ENCRYPTION || op == 0x2019) && len >= 2 ?
          link_by_handle(h, le16(p)) : NULL);
     long previous_result = result_link ? result_link->result_until : 0;
+    link_t *setup_link = result_link;
 
+    if (len >= 6 && (op == OP_IO_CAP_REPLY || op == OP_USER_CONFIRM_REPLY ||
+                     op == OP_LINK_KEY_REPLY || op == OP_LINK_KEY_NEG_REPLY || op == OP_PIN_CODE_REPLY))
+        setup_link = link_by_addr(h, p);
+    if (setup_link && setup_expired(setup_link, now_ms())) return NOT_SENT;
     if (result_link) {
         long until = now_ms() + (result_link->le ? 4000 : T_SETUP_TIMEOUT);
         long cap = result_link->ready && result_link->security_until ?
@@ -141,7 +160,7 @@ int send_cmd(host_t *h, unsigned op, const void *p, int len)
         if (result_link) result_link->result_until = previous_result;
         if (!h->closing) apply_read_plan(h);
         log_line("command %#06x: receive prerequisite not ready", op);
-        return 0;
+        return NOT_SENT;
     }
     if (g_tune.trace) {
         unsigned char c[64];
@@ -150,13 +169,19 @@ int send_cmd(host_t *h, unsigned op, const void *p, int len)
         if (op == OP_LINK_KEY_REPLY && k >= 22) memset(c + 6, 0, 16);   /* never a key in the log */
         log_hex("trace cmd", op, c, len);
     }
-    ok = host_running(h) && h->hci.ops->cmd(h->hci.ctx, op, p, len);
+    int admitted = host_running(h) && (!setup_link || !setup_expired(setup_link, now_ms()));
+    ok = admitted && h->hci.ops->cmd(h->hci.ctx, op, p, len);
     if (!ok) {
         h->command_until = previous;
         if (result_link) result_link->result_until = previous_result;
         apply_read_plan(h);
     }
-    return ok;
+    return ok ? SUBMITTED : admitted ? UNCERTAIN : NOT_SENT;
+}
+
+int send_cmd(host_t *h, unsigned op, const void *p, int len)
+{
+    return submit_cmd(h, op, p, len) == SUBMITTED;
 }
 
 int slot_of(host_t *h, const link_t *l) { return (int)(l - h->links); }
@@ -417,7 +442,8 @@ int l2_send(host_t *h, link_t *l, unsigned cid, const unsigned char *d, int len)
     put16(pkt + 4, (unsigned)len);
     put16(pkt + 6, cid);
     memcpy(pkt + 8, d, (size_t)len);
-    if (!host_running(h) || !h->hci.ops->acl_send(h->hci.ctx, pkt, 8 + len, &submitted)) return 0;
+    if (!host_running(h) || setup_expired(l, now_ms()) ||
+        !h->hci.ops->acl_send(h->hci.ctx, pkt, 8 + len, &submitted)) return 0;
     h->output_until = radio_event_deadline(RADIO_WINDOW_OUTPUT, submitted, 0);
 
     pool->credits--;
@@ -548,7 +574,7 @@ static void chan_tick(host_t *h, link_t *l, chan *c, long now)
 
 static void on_signaling(host_t *h, link_t *l, const unsigned char *d, int len)
 {
-    while (len >= 4 && !l->disconnecting) {
+    while (len >= 4 && !l->disconnecting && !setup_expired(l, now_ms())) {
         unsigned char code = d[0], id = d[1], r[16];
         int clen = (int)le16(d + 2);
         const unsigned char *c = d + 4;
@@ -1068,7 +1094,7 @@ void link_ready(host_t *h, link_t *l)
 {
     pad_info info;
 
-    if (l->disconnecting) return;
+    if (l->disconnecting || setup_expired(l, now_ms())) return;
     l->ready = 1;
     l->ssp_stage = 0;
     if (memcmp(h->last_call, l->addr, 6) == 0) {    /* the call worked: no extra tries left */
@@ -1222,7 +1248,8 @@ void on_acl(host_t *h, const unsigned char *pkt, int len)
     if (l->rx_need && l->rx_len >= l->rx_need) {
         int need = l->rx_need;
         l->rx_need = 0;
-        on_frame(h, l, le16(l->rx + 2), l->rx + 4, need - 4);
+        if (!setup_expired(l, l->last_acl))
+            on_frame(h, l, le16(l->rx + 2), l->rx + 4, need - 4);
     }
 }
 
@@ -1550,6 +1577,11 @@ static int inquiry_valid(const unsigned char *ev, int len)
     return 1;
 }
 
+static int accepts_security(const link_t *l)
+{
+    return l && !l->disconnecting && !setup_expired(l, now_ms());
+}
+
 void on_event(host_t *h, const unsigned char *ev, int len)
 {
     unsigned char p[32];
@@ -1715,7 +1747,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x06:  /* Authentication Complete: status, handle */
-        if (len < 5 || !(l = link_by_handle(h, le16(ev + 3))) || l->disconnecting) break;
+        if (len < 5 || !accepts_security(l = link_by_handle(h, le16(ev + 3)))) break;
         l->security_until = l->result_until = 0;
         l->ssp_stage = 0;
         if (ev[2] == 0) {
@@ -1735,7 +1767,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x08:  /* Encryption Change: status, handle, enabled */
-        if (len < 6 || !(l = link_by_handle(h, le16(ev + 3))) || l->disconnecting) break;
+        if (len < 6 || !accepts_security(l = link_by_handle(h, le16(ev + 3)))) break;
         l->security_until = l->result_until = 0;
         if (l->le) {
             le_on_encryption(h, l, ev[2], ev[5]);
@@ -1748,7 +1780,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x30:  /* Encryption Key Refresh Complete: status, handle */
-        if (len < 5 || !(l = link_by_handle(h, le16(ev + 3))) || !l->le || l->disconnecting) break;
+        if (len < 5 || !accepts_security(l = link_by_handle(h, le16(ev + 3))) || !l->le) break;
         l->security_until = l->result_until = 0;
         le_on_encryption(h, l, ev[2], ev[2] == 0);
         break;
@@ -1841,17 +1873,9 @@ void on_event(host_t *h, const unsigned char *ev, int len)
             memcpy(h->collision_addr, h->reject_addr, 6);
             h->collision_blocked = 1;
             log_line("pad %s: no call of its own was pending; a link exists, left alone", addr_str(h->reject_addr));
-        } else if (le16(ev + 4) == OP_AUTH_REQUESTED) {
-            /* Usually a collision with the pad's own authentication:
-             * wait and see, and ask again if nothing comes of it. */
-            for (i = 0; i < HOST_MAX_PADS; i++) {
-                l = &h->links[i];
-                if (l->used && l->auth_sent && !l->auth_ok) {
-                    l->auth_sent = 0;
-                    l->t_conn = now_ms();
-                }
-            }
         }
+        /* Authentication Requested status carries no handle. Wait for
+         * the per-link event or the original deadline, even on error. */
         break;
 
     case 0x13:  /* Number Of Completed Packets: (handle, count) pairs */
@@ -1863,7 +1887,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x16:  /* PIN Code Request: legacy pairing */
-        if (len < 8 || !(l = link_by_addr(h, ev + 2)) || l->disconnecting) break;
+        if (len < 8 || !accepts_security(l = link_by_addr(h, ev + 2))) break;
         if (!l->security_until) l->security_until = now_ms() + T_SETUP_TIMEOUT;
         memset(p, 0, sizeof p);
         memcpy(p, ev + 2, 6);
@@ -1883,7 +1907,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x17:  /* Link Key Request */
-        if (len < 8 || !(l = link_by_addr(h, ev + 2)) || l->disconnecting) break;
+        if (len < 8 || !accepts_security(l = link_by_addr(h, ev + 2))) break;
         if (!l->security_until) l->security_until = now_ms() + T_SETUP_TIMEOUT;
         {
             db_rec *r = db_find(h, ev + 2);
@@ -1900,7 +1924,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x18:  /* Link Key Notification: addr, key, type */
-        if (len < 25 || !(l = link_by_addr(h, ev + 2)) || l->disconnecting) break;
+        if (len < 25 || !accepts_security(l = link_by_addr(h, ev + 2))) break;
         if (!l->security_until) l->security_until = now_ms() + T_SETUP_TIMEOUT;
         {
             db_rec *r = db_put(h, ev + 2);
@@ -1912,7 +1936,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x31:  /* IO Capability Request */
-        if (len < 8 || !(l = link_by_addr(h, ev + 2)) || l->disconnecting) break;
+        if (len < 8 || !accepts_security(l = link_by_addr(h, ev + 2))) break;
         if (!l->security_until) l->security_until = now_ms() + T_SETUP_TIMEOUT;
         if (!send_io_cap_reply(h, ev + 2)) break;
         l->ssp_stage = 2;
@@ -1920,7 +1944,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x33:  /* User Confirmation Request */
-        if (len < 8 || !(l = link_by_addr(h, ev + 2)) || l->disconnecting) break;
+        if (len < 8 || !accepts_security(l = link_by_addr(h, ev + 2))) break;
         if (!l->security_until) l->security_until = now_ms() + T_SETUP_TIMEOUT;
         if (!send_cmd(h, OP_USER_CONFIRM_REPLY, ev + 2, 6)) break;
         l->ssp_stage = 3;
@@ -1939,10 +1963,16 @@ void on_event(host_t *h, const unsigned char *ev, int len)
 void link_step(host_t *h, link_t *l, long now)
 {
     unsigned char p[3];
+    auth_action auth;
 
     if (l->disconnecting) {
         if (disconnect_outcome(now, l->disconnect_until, -1) == DROP_LOCAL)
             retire_local(h, l);
+        return;
+    }
+    auth = link_auth(l, now);
+    if (l->connected && auth == AUTH_EXPIRED) {
+        link_disconnect(h, l, "setup did not finish");
         return;
     }
     if (l->le) {
@@ -1969,16 +1999,17 @@ void link_step(host_t *h, link_t *l, long now)
         }
         l->t_ssp = now;
     }
-    if (!l->ready && now - l->t_conn > T_SETUP_TIMEOUT) {
-        link_disconnect(h, l, "setup did not finish");
-        return;
-    }
-
     /* Authentication and encryption. */
     if (!l->auth_ok) {
-        if (!l->auth_sent && now - l->t_conn >= (l->pairing ? 0 : T_SELF_AUTH)) {
+        if (auth == AUTH_SEND) {
             put16(p, l->handle);
-            if (send_cmd(h, OP_AUTH_REQUESTED, p, 2)) l->auth_sent = 1;
+            switch (submit_cmd(h, OP_AUTH_REQUESTED, p, 2)) {
+            case SUBMITTED: l->auth_sent = 1; break;
+            case UNCERTAIN: l->auth_retry_at = -1; break;
+            case NOT_SENT:
+                l->auth_retry_at = l->auth_retry_at ? -1 : now_ms() + T_SELF_AUTH;
+                break;
+            }
         }
         return;
     }
@@ -2273,10 +2304,12 @@ void host_poll(host_t *h, int timeout_ms)
         }
     }
     for (i = 0; i < HOST_MAX_PADS; i++) {
-        if (!h->links[i].used) continue;
-        link_step(h, &h->links[i], now);
-        if (h->links[i].used && h->links[i].pairing && !h->links[i].ready &&
-            !h->links[i].le) linking = 1;
+        link_t *l = &h->links[i];
+        if (!l->used) continue;
+        long current = now_ms();
+        /* Preserve normal poll timing but never step past a deadline. */
+        link_step(h, l, l->disconnecting || setup_expired(l, current) ? current : now);
+        if (l->used && l->pairing && !l->ready && !l->le) linking = 1;
     }
     le_poll(h, now);
 

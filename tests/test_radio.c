@@ -122,6 +122,63 @@ static void check_failure_table(void)
     CHECK(!l->check_failures);
 }
 
+static void setup_deadline_table(void)
+{
+    /* S: reconstructed R2 link at 865818, request at 866620.
+     * D: rejection at that instant, a second link, all boundary cases. */
+    const unsigned char status[] = { 0x0f, 4, 0x0c, 1, 0x11, 4 };
+    host_t h = { .ev.running = stop_requested };
+    link_t *l = h.links;
+    auth_state s = { .connected = 1000 };
+    puts("C06: immutable setup deadline");
+    ph_clock_hook = test_time;
+    tick = 866620;
+    *l = (link_t){ .used=1, .connected=1, .auth_sent=1, .t_conn=865818 };
+    l[1] = (link_t){ .used=1, .connected=1, .auth_sent=1, .t_conn=865000 };
+    on_event(&h, status, sizeof status);
+    CHECK(l->auth_sent && l->t_conn + T_SETUP_TIMEOUT == 895818);
+    CHECK(l[1].auth_sent && l[1].t_conn == 865000);
+    CHECK(auth_due(s, 1799) == AUTH_WAIT);
+    CHECK(auth_due(s, 1800) == AUTH_SEND);
+    s.pairing = 1;
+    CHECK(auth_due(s, 1000) == AUTH_SEND);
+    s.sent = 1;
+    CHECK(auth_due(s, 30999) == AUTH_WAIT);
+    CHECK(auth_due(s, 31000) == AUTH_EXPIRED);
+    s.ready = 1;
+    CHECK(auth_due(s, 31001) == AUTH_WAIT);
+    *l = (link_t){ .used=1, .connected=1, .t_conn=1000, .pairing=1 };
+    tick = 30999;
+    link_step(&h, l, tick);
+    CHECK(l->auth_retry_at == 31799);
+    l->ssp_stage = 1;
+    link_step(&h, l, ++tick);
+    CHECK(l->disconnecting && l->ssp_stage == 1 && !l->auth_sent);
+    *l = (link_t){ .used=1, .connected=1, .t_conn=1000 };
+    tick = 1800;
+    link_step(&h, l, tick);
+    CHECK(l->auth_retry_at == 2600);
+    tick = 2599;
+    link_step(&h, l, tick);
+    CHECK(l->auth_retry_at == 2600);
+    link_step(&h, l, ++tick);
+    CHECK(l->auth_retry_at < 0);
+    /* D: queued success exactly at expiry cannot advance setup, but
+     * ready-link reauthentication is independent of the setup timer. */
+    const unsigned char success[] = { 6, 3, 0, 2, 0 };
+    l->handle = 2;
+    tick = 31000;
+    on_event(&h, success, sizeof success);
+    CHECK(!l->auth_ok);
+    l->ready = 1;
+    on_event(&h, success, sizeof success);
+    CHECK(l->auth_ok);
+    *l = (link_t){ .used=1, .connected=1, .le=1, .t_conn=1000 };
+    link_step(&h, l, tick);
+    CHECK(l->disconnecting);
+    ph_clock_hook = NULL;
+}
+
 static void lifecycle_table(void)
 {
     static const struct {
@@ -570,6 +627,7 @@ int main(void)
     opening_stop_table();
     disconnect_table();
     check_failure_table();
+    setup_deadline_table();
     lifecycle_table();
     link_check_table();
     rssi_reply_table();

@@ -1,5 +1,14 @@
 #include "radio.h"
 #include "ps5_power.h"
+#include "host_int.h"
+
+auth_action auth_due(auth_state s, long now)
+{
+    if (!s.ready && now >= s.connected + T_SETUP_TIMEOUT) return AUTH_EXPIRED;
+    if (s.sent || s.retry_at < 0) return AUTH_WAIT;
+    long due = s.retry_at ? s.retry_at : s.connected + (s.pairing ? 0 : T_SELF_AUTH);
+    return now >= due ? AUTH_SEND : AUTH_WAIT;
+}
 
 int may_continue(int stop, int web_stop, int power)
 {

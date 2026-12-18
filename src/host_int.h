@@ -204,6 +204,7 @@ typedef struct {
     long security_until, result_until, disconnect_until;
 
     int auth_sent, auth_ok, enc_sent, enc_on;
+    long auth_retry_at;  /* 0 first attempt, positive retry time, -1 exhausted */
     int ssp_stage;                  /* pairing steps we answered: 1 key refused, 2 capabilities given, 3 confirmed */
     long t_ssp;                     /* when the last one was answered */
     long t_auth_ok, t_secure;
@@ -355,6 +356,7 @@ int  host_running(const host_t *h);
 void on_event(host_t *h, const unsigned char *ev, int len);
 void on_acl(host_t *h, const unsigned char *pkt, int len);
 void link_step(host_t *h, link_t *l, long now);
+int setup_expired(const link_t *l, long now);
 void check_link(host_t *h, link_t *l, long now);
 int  hci_sync(host_t *h, unsigned op, const void *p, int plen);
 int  slot_of(host_t *h, const link_t *l);

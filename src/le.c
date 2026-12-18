@@ -87,7 +87,6 @@ enum {
 #define T_ATT_RESEND     1500
 #define ATT_TRIES           4
 #define T_SCAN_REFRESH   5000
-#define T_SETUP         30000
 
 /* ---- helpers --------------------------------------------------------------- */
 
@@ -512,7 +511,7 @@ void le_on_meta(host_t *h, const unsigned char *ev, int len)
     case 0x09:  /* Generate DHKey Complete */
         l = h->dhkey_owner;
         h->dhkey_owner = NULL;
-        if (!l || !l->used || l->disconnecting) break;
+        if (!l || !l->used || l->disconnecting || setup_expired(l, now_ms())) break;
         l->result_until = 0;
         if (len >= 34 && ev[1] == 0) {
             memcpy(l->le_s.dhkey, ev + 2, 32);
@@ -1260,7 +1259,7 @@ void le_on_frame(host_t *h, link_t *l, unsigned cid, const unsigned char *d, int
     else if (cid == CID_SMP) {
         if (len > 0 && l->le_s.smp != SMP_IDLE && l->le_s.smp != SMP_DONE &&
             l->le_s.smp != SMP_FAILED && !l->security_until)
-            l->security_until = now_ms() + T_SETUP;
+            l->security_until = now_ms() + T_SETUP_TIMEOUT;
         on_smp(h, l, d, len);
         if (l->le_s.smp == SMP_DONE || l->le_s.smp == SMP_FAILED) l->security_until = 0;
     }
@@ -1304,10 +1303,6 @@ void le_step(host_t *h, link_t *l, long now)
         return;
     }
     if (l->disconnecting) return;
-    if (!l->ready && now - l->t_conn > T_SETUP) {
-        link_disconnect(h, l, "setup did not finish");
-        return;
-    }
 
     if (!l->enc_on) {
         if (e->bonded) {

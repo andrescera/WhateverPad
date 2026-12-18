@@ -9,6 +9,13 @@ typedef enum { DROP_WAIT, DROP_LOCAL, DROP_CONFIRMED } drop_action;
 /* status -1: no terminal event; deadline zero: submission failed. */
 drop_action disconnect_outcome(long now, long deadline, int status);
 
+typedef enum { AUTH_WAIT, AUTH_SEND, AUTH_EXPIRED } auth_action;
+typedef struct {
+    long connected, retry_at;
+    int ready, pairing, sent;
+} auth_state;
+auth_action auth_due(auth_state state, long now);
+
 typedef enum { RADIO_NOTHING, RADIO_OPEN, RADIO_CLOSE } radio_action;
 #define RADIO_LINGER_MS 30000L
 
