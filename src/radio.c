@@ -15,6 +15,86 @@ int inquiry_status_owned(int own_pending, unsigned opcode)
     return own_pending && opcode == OP_INQUIRY;
 }
 
+search_step search_decide(search_state state, search_event event)
+{
+    search_step hold = {state, SEARCH_IGNORE};
+    search_step deny = {state, SEARCH_DENY};
+    search_step idle = {INQUIRY_IDLE, SEARCH_CHANGE};
+    int suspended = state == SEARCH_DRAIN || state == SEARCH_PAUSED || state == SEARCH_STOPPED;
+
+    switch (event) {
+    case SEARCH_STOP:
+        return state == SEARCH_STOPPED ? hold : (search_step){SEARCH_STOPPED, SEARCH_CHANGE};
+    case SEARCH_PAIR:
+        return suspended ? deny : (search_step){state, SEARCH_ARM};
+    case SEARCH_PAUSE:
+        return state == INQUIRY_IDLE ? (search_step){SEARCH_DRAIN, SEARCH_CHANGE} : deny;
+    case SEARCH_QUIET:
+        return state == SEARCH_DRAIN ? (search_step){SEARCH_PAUSED, SEARCH_CHANGE} : hold;
+    case SEARCH_VETO:
+        return state == SEARCH_DRAIN ? idle : hold;
+    case SEARCH_RESUME:
+        return state == SEARCH_PAUSED ? idle : hold;
+    case SEARCH_TICK:
+    case SEARCH_SENT: {
+        /* Uncertainty prevents a quiet minute, not another search. Until
+         * accepted, a replacement's refusal cannot resolve the older round. */
+        int retry = state == UNCONFIRMED_PENDING || state == UNCONFIRMED_ACTIVE;
+        if (!retry && state != INQUIRY_IDLE && state != CANCEL_FINISHED) return hold;
+        if (event == SEARCH_TICK) return (search_step){state, SEARCH_SEND};
+        return (search_step){retry ? RECHECK_PENDING : INQUIRY_PENDING, SEARCH_CHANGE};
+    }
+    case SEARCH_ACCEPT:
+    case SEARCH_REFUSE:
+    case SEARCH_BUSY:
+        if (state == INQUIRY_PENDING) {
+            if (event == SEARCH_REFUSE) return idle;
+            return (search_step){event == SEARCH_ACCEPT ? INQUIRY_ACTIVE : INQUIRY_BUSY, SEARCH_CHANGE};
+        }
+        if (state == RECHECK_PENDING)
+            return (search_step){event == SEARCH_ACCEPT ? INQUIRY_ACTIVE : RECHECK_BUSY, SEARCH_CHANGE};
+        if (state == CANCEL_PENDING)
+            return (search_step){event == SEARCH_ACCEPT ? CANCEL_ACTIVE : CANCEL_FINISHED, SEARCH_CHANGE};
+        if (state == CANCEL_RECHECK) return (search_step){CANCEL_ACTIVE, SEARCH_CHANGE};
+        if (state == UNCONFIRMED_PENDING)
+            return event == SEARCH_ACCEPT ? (search_step){UNCONFIRMED_ACTIVE, SEARCH_CHANGE} : idle;
+        return hold;
+    case SEARCH_COMPLETE:
+        switch (state) {
+        case INQUIRY_PENDING: case INQUIRY_ACTIVE: case INQUIRY_BUSY:
+        case UNCONFIRMED_PENDING: case UNCONFIRMED_ACTIVE: case RECHECK_BUSY: return idle;
+        case CANCEL_PENDING: case CANCEL_ACTIVE: return (search_step){CANCEL_FINISHED, SEARCH_CHANGE};
+        case RECHECK_PENDING: return (search_step){INQUIRY_PENDING, SEARCH_CHANGE};
+        case CANCEL_RECHECK: return (search_step){CANCEL_PENDING, SEARCH_CHANGE};
+        default: return hold;
+        }
+    case SEARCH_EXPIRE:
+        if (state == INQUIRY_BUSY) return idle;
+        if (state == RECHECK_BUSY) return (search_step){UNCONFIRMED_ACTIVE, SEARCH_CHANGE};
+        if (state == INQUIRY_PENDING || state == INQUIRY_ACTIVE || state == RECHECK_PENDING)
+            return (search_step){state, SEARCH_CANCEL};
+        return hold;
+    case SEARCH_CANCEL_SENT:
+        switch (state) {
+        case INQUIRY_IDLE: case INQUIRY_BUSY: return (search_step){CANCEL_FINISHED, SEARCH_CHANGE};
+        case INQUIRY_PENDING: return (search_step){CANCEL_PENDING, SEARCH_CHANGE};
+        case INQUIRY_ACTIVE: return (search_step){CANCEL_ACTIVE, SEARCH_CHANGE};
+        case RECHECK_PENDING: return (search_step){CANCEL_RECHECK, SEARCH_CHANGE};
+        default: return hold;
+        }
+    case SEARCH_CANCEL_OK:
+    case SEARCH_CANCEL_FAIL:
+    case SEARCH_CANCEL_LATE:
+        if (state == CANCEL_FINISHED) return idle;
+        if (state != CANCEL_PENDING && state != CANCEL_ACTIVE && state != CANCEL_RECHECK) return hold;
+        if (event == SEARCH_CANCEL_OK) return idle;
+        return (search_step){state == CANCEL_PENDING ? UNCONFIRMED_PENDING : UNCONFIRMED_ACTIVE,
+                             SEARCH_CHANGE};
+    case SEARCH_STALE: case SEARCH_EVENTS: return hold;
+    }
+    return hold;
+}
+
 int may_continue(int stop, int web_stop, int power)
 {
     return !stop && !web_stop && power != POWER_GOING_TO_REST && power != POWER_IN_REST;

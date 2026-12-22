@@ -303,15 +303,14 @@ struct host {
     link_t *dhkey_owner;            /* the link a DHKey is being made for */
 
     long pair_until;
-    unsigned cancel_pending, scan_pending;
-    enum { INQUIRY_ENDED, INQUIRY_SENT, INQUIRY_ACCEPTED } inquiry_live;
-    unsigned cancelled_statuses; /* Cancel completed before its Inquiry status */
-    int cancel_latest, scan_live, scan_enable;
-    int pause_requested;
+    search_state inquiring;
+    unsigned cancel_pending, retired_statuses;
+    long cancel_at;
+    unsigned scan_pending;
+    enum { SCAN_OFF, SCAN_ON, SCAN_DISABLING } scan_state;
     long pause_drain, pause_started, pause_until;
     long purge_at;                  /* when stale links were last cleared */
     long yield_at;                  /* when events were last left to the system */
-    enum { INQUIRY_IDLE, INQUIRY_PENDING, INQUIRY_ACTIVE, INQUIRY_BUSY } inquiring;
     unsigned char defer_rec[14];    /* a pad found whose extended answer came empty (cut short) */
     long defer_at;                  /* since when it waits for a complete one; 0: none */
     unsigned char last_call[14];    /* the answer the last call was made from */

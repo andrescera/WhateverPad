@@ -121,7 +121,226 @@ static void inquiry_ownership_table(void)
 static long tick;
 static long test_time(void) { return tick; }
 
-static void inquiry_expiry_table(void)
+/* Independent oracle from the pre-code decision table. Letters are new
+ * states; symbols are actions without a state change. Last two columns:
+ * stale reply and lost Cancel watchdog. */
+static void search_cells(void)
+{
+    const char states[] = "IPABCKFUVRTWQHZ";
+    const char *rows[] = {
+        /*   new poll sent A R B D X C + - pause quiet veto end stop stale late */
+        /* I */ "*>P.....F..Q...Z..",
+        /* P */ "*..AIBI<C..!...Z..",
+        /* A */ "*.....I<K..!...Z..",
+        /* B */ "*.....IIF..!...Z..",
+        /* C */ "*..KFFF..IU!...Z.U",
+        /* K */ "*.....F..IV!...Z.V",
+        /* F */ "*>P......II!...Z.I",
+        /* U */ "*>RVIII....!...Z..",
+        /* V */ "*>R...I....!...Z..",
+        /* R */ "*..AWWP<T..!...Z..",
+        /* T */ "*..KKKC..IV!...Z.V",
+        /* W */ "*.....IV...!...Z..",
+        /* Q */ "!..........!HI.Z..",
+        /* H */ "!..........!..IZ..",
+        /* Z */ "!..........!......",
+    };
+    _Static_assert(sizeof states-1 == SEARCH_STATES, "state inventory");
+    _Static_assert(sizeof rows / sizeof *rows == SEARCH_STATES, "row inventory");
+    int bad = 0;
+    for (int s = 0; s < SEARCH_STATES; s++) {
+        CHECK(strlen(rows[s]) == SEARCH_EVENTS);
+        if (strlen(rows[s]) != SEARCH_EVENTS) continue;
+        for (int e = 0; e < SEARCH_EVENTS; e++) {
+            char cell = rows[s][e];
+            const char *next = strchr(states, cell);
+            search_action action = next ? SEARCH_CHANGE : cell == '*' ? SEARCH_ARM :
+                cell == '>' ? SEARCH_SEND : cell == '<' ? SEARCH_CANCEL :
+                cell == '!' ? SEARCH_DENY : SEARCH_IGNORE;
+            search_step got = search_decide(s, e);
+            int ok = got.action == action && got.next == (search_state)(next ? next-states : s);
+            if (!ok) {
+                bad++;
+                printf("cell %c event %d expected %c got %d/%d\n", states[s], e, cell, got.next, got.action);
+            }
+            CHECK(ok);
+        }
+    }
+    printf("search cells: %d tested, %d mismatches\n", SEARCH_STATES*SEARCH_EVENTS, bad);
+}
+
+/* Record real host submissions, not scheduler intent. No device or generated
+ * replies: the test supplies the review's event bytes directly to on_event. */
+typedef struct { int inquiries, cancels, quiet, reads, deny_reads, bad_plan; long last; } search_log;
+
+static int record_command(void *ctx, unsigned op, const void *params, int len)
+{
+    search_log *log = ctx;
+    if (op == OP_INQUIRY) {
+        CHECK(len == 5 && ((const unsigned char *)params)[3] == 8);
+        log->inquiries++;
+        log->last = tick;
+    } else if (op == OP_INQUIRY_CANCEL) {
+        CHECK(len == 0);
+        log->cancels++;
+    } else CHECK(0);
+    return 1;
+}
+
+static int continuous_reads(void *ctx, int ev, int acl, long until, const char *reason)
+{
+    search_log *log = ctx;
+    (void)reason;
+    log->reads++;
+    if (!ev && !acl) {
+        log->quiet++;
+        return 1;
+    }
+    if (ev != 1 || acl != 1 || until != LONG_MAX) log->bad_plan++;
+    return !log->deny_reads && ev == 1 && acl == 1;
+}
+
+static int no_packets(void *ctx, unsigned char *p, int size)
+{
+    (void)ctx; (void)p; (void)size;
+    return 0;
+}
+
+static int poll_now(void *ctx, int timeout)
+{
+    (void)ctx; (void)timeout;
+    return 0;
+}
+
+static void regression_missed_complete_renewed_pair(void)
+{
+    static const hci_ops ops = {.cmd=record_command, .set_reads=continuous_reads,
+        .pump=poll_now, .next_event=no_packets, .next_acl=no_packets};
+    const unsigned char ok[] = {15,4,0,1,1,4}, done[] = {1,1,0};
+    const unsigned char refused[] = {14,4,1,2,4,12}, cancelled[] = {14,4,1,2,4,0};
+    const unsigned char input[] = {1,32,15,0,11,0,66,0,161,1,128,128,128,128,8,0,0,0,0};
+    int light = g_tune.ps_light;
+    g_tune.ps_light = 0; /* R4: no unrelated synchronous page-scan tuning */
+    ph_clock_hook = test_time;
+    for (int variant = 0; variant < 7; variant++) {
+        int watchdog = variant == 1;
+        search_log log = {0};
+        host_t h = {.hci={.ops=&ops,.ctx=&log}, .ps_check_at=LONG_MAX};
+        tick = 1000000;
+        link_t *l = link_new(&h, (const unsigned char[]){1,2,3,4,5,6});
+        l->connected = l->handle = l->ready = l->announced = 1;
+        l->auth_ok = l->enc_on = l->ids_known = l->init_done = 1;
+        l->t_secure = l->t_conn = l->last_acl = tick;
+        l->ctrl.st = l->intr.st = CH_OPEN;
+        l->prof = profile_find(0x054c,0x05c4);
+        CHECK(host_pair(&h, 60));
+        tick += watchdog ? 0 : variant == 6 ? 59996 : 49756;
+        on_acl(&h, input, sizeof input);
+        host_poll(&h, 0);
+        CHECK(log.inquiries == 1);
+        tick += 4;
+        if (variant != 6) on_event(&h, ok, sizeof ok);
+        tick = watchdog ? 1014244 : 1060000;
+        on_acl(&h, input, sizeof input);
+        host_poll(&h, 0);
+        CHECK(log.cancels == 1);
+        tick += 4;
+        if (variant == 6) {
+            /* R3 through the actual expiry poll, without setting an internal state. */
+            on_event(&h, (const unsigned char[]){15,4,12,1,1,4}, 6);
+            CHECK(!host_request_pause(&h));
+            on_event(&h, refused, sizeof refused);
+            CHECK(host_request_pause(&h));
+            continue;
+        }
+        if (variant == 2 || variant == 3 || variant == 5) {
+            tick += 2000;
+            host_poll(&h, 0);
+            CHECK(!host_request_pause(&h));
+            if (variant == 2) {
+                /* A late success during idle still settles the old round. */
+                on_event(&h, cancelled, sizeof cancelled);
+                CHECK(host_pause_status(&h, tick) == PAUSE_AVAILABLE);
+                continue;
+            }
+            if (variant == 5) {
+                CHECK(host_pair(&h, 60));
+                log.deny_reads = 1;
+                host_poll(&h, 0);
+                CHECK(log.inquiries == 1);
+                log.deny_reads = 0;
+                on_event(&h, cancelled, sizeof cancelled);
+                CHECK(h.inquiring == INQUIRY_IDLE && !h.cancel_pending);
+            }
+        } else on_event(&h, refused, sizeof refused);
+        CHECK(host_pause_status(&h, tick) == PAUSE_SEARCH);
+        if (watchdog) {
+            host_poll(&h, 0);
+            CHECK(log.inquiries == 2);
+            if (log.inquiries == 2) {
+                on_event(&h, ok, sizeof ok);
+                tick += 10240;
+                on_event(&h, done, sizeof done);
+            }
+        }
+        if (variant == 4) {
+            CHECK(host_pair(&h, 60));
+            host_poll(&h, 0);
+            CHECK(log.inquiries == 2);
+            on_event(&h, (const unsigned char[]){15,4,12,1,1,4}, 6);
+            tick += 60000;
+            on_acl(&h, input, sizeof input);
+            host_poll(&h, 0);
+            CHECK(!host_request_pause(&h)); /* replacement refused, old end unknown */
+        }
+        int before = log.inquiries, cancels = log.cancels;
+        CHECK(host_pair(&h, 60));
+        long end = tick + 60000;
+        for (; tick <= end; tick += 4) {
+            on_acl(&h, input, sizeof input);
+            if (log.inquiries > before && tick == log.last + 10240)
+                on_event(&h, done, sizeof done);
+            host_poll(&h, 0);
+            if (tick == log.last) {
+                if (variant == 3 && log.inquiries == before+1) {
+                    /* Old cancel and completion before replacement status. */
+                    on_event(&h, cancelled, sizeof cancelled);
+                    on_event(&h, done, sizeof done);
+                    CHECK(h.inquiring == INQUIRY_PENDING);
+                }
+                on_event(&h, ok, sizeof ok);
+            }
+            if (tick < end && host_pause_status(&h, tick) != PAUSE_SEARCH) {
+                CHECK(0);
+                break;
+            }
+        }
+        printf("R4 variant=%d renewed Classic inquiries=%d\n", variant, log.inquiries-before);
+        CHECK(log.inquiries-before == 6 && log.cancels-cancels == 1);
+        CHECK(!host_request_pause(&h));
+        if (log.cancels > cancels) on_event(&h, cancelled, sizeof cancelled);
+        CHECK(host_connected(&h, 0) && host_request_pause(&h));
+        if (host_pausing(&h)) {
+            host_poll(&h, 0);
+            CHECK(log.quiet == 1 && host_pause_left(&h) == 60);
+            int reads = log.reads, sent = log.inquiries + log.cancels;
+            CHECK(!host_pair(&h, 60));
+            tick += 59999;
+            host_poll(&h, 0);
+            CHECK(log.reads == reads && log.inquiries + log.cancels == sent);
+            CHECK(host_pause_left(&h) == 1);
+            tick++;
+            host_poll(&h, 0);
+            CHECK(!host_pausing(&h) && log.reads > reads && log.quiet == 1);
+            CHECK(!log.bad_plan);
+            CHECK(host_connected(&h, 0) && host_pause_status(&h, tick) == PAUSE_AVAILABLE);
+        }
+    }
+    g_tune.ps_light = light;
+    ph_clock_hook = NULL;
+}
+
+static void regression_late_inquiry_refusal(void)
 {
     /* R3: last Inquiry at +59996, expiry poll at +60000, next drain
      * at +60004. Order variants use the same production reply handlers.
@@ -152,7 +371,7 @@ static void inquiry_expiry_table(void)
         CHECK(host_pause_status(&h, tick) == PAUSE_SEARCH);
         search_submitted(&h, OP_LE_SET_SCAN_ENABLE, (const unsigned char[]){0,0}, 2);
         search_submitted(&h, OP_INQUIRY_CANCEL, NULL, 0);
-        h.inquiring = INQUIRY_IDLE; /* scheduler released by the expiry poll */
+        CHECK(h.inquiring == (*cases[i].before ? CANCEL_ACTIVE : CANCEL_PENDING));
         tick = 60004;
         printf("Inquiry expiry: %s | %s\n", cases[i].before, cases[i].after);
         for (int j = 0; cases[i].after[j]; j++) {
@@ -160,14 +379,17 @@ static void inquiry_expiry_table(void)
             const unsigned char *event = c == 'A' ? accepted : c == 'R' ? refused :
                 c == 'S' ? scan : c == 'D' ? done : c == '+' ? cancelled : failed;
             on_event(&h, event, event[1]+2);
-            CHECK(h.inquiring == INQUIRY_IDLE);
+            CHECK(h.inquiring == INQUIRY_IDLE || h.inquiring == CANCEL_PENDING ||
+                  h.inquiring == CANCEL_ACTIVE || h.inquiring == CANCEL_FINISHED ||
+                  h.inquiring == UNCONFIRMED_PENDING || h.inquiring == UNCONFIRMED_ACTIVE);
+            CHECK(search_decide(h.inquiring, SEARCH_EXPIRE).action != SEARCH_CANCEL);
             CHECK(host_pause_status(&h, tick) ==
                   (cases[i].available[j] == '1' ? PAUSE_AVAILABLE : PAUSE_SEARCH));
         }
         tick += 600000;
         int settled = cases[i].available[strlen(cases[i].after)-1] == '1';
         CHECK(host_request_pause(&h) == settled);
-        h.pause_requested = 0;
+        if (settled) h.inquiring = search_decide(h.inquiring, SEARCH_VETO).next;
         pair = 1;
         CHECK(host_pause_status(&h, tick) == PAUSE_SEARCH);
         h.closing = 1;
@@ -180,7 +402,7 @@ static void inquiry_expiry_table(void)
     search_submitted(&h, OP_INQUIRY, NULL, 0);
     search_submitted(&h, OP_INQUIRY_CANCEL, NULL, 0);
     on_event(&h, inquiry_error, sizeof inquiry_error);
-    CHECK(!h.inquiry_live && host_pause_status(&h, tick) == PAUSE_SEARCH);
+    CHECK(h.inquiring == CANCEL_FINISHED && host_pause_status(&h, tick) == PAUSE_SEARCH);
     on_event(&h, cancel_error, sizeof cancel_error);
     CHECK(host_pause_status(&h, tick) == PAUSE_AVAILABLE);
     search_submitted(&h, OP_INQUIRY, NULL, 0);
@@ -190,7 +412,7 @@ static void inquiry_expiry_table(void)
     search_submitted(&h, OP_INQUIRY, NULL, 0);
     h.inquiring = INQUIRY_PENDING;
     on_event(&h, refused, sizeof refused);
-    CHECK(h.inquiring == INQUIRY_PENDING && h.inquiry_live);
+    CHECK(h.inquiring == INQUIRY_PENDING && host_pause_status(&h, tick) == PAUSE_SEARCH);
     on_event(&h, accepted, sizeof accepted);
     CHECK(h.inquiring == INQUIRY_ACTIVE);
     on_event(&h, done, sizeof done);
@@ -202,10 +424,11 @@ static void inquiry_expiry_table(void)
     search_submitted(&h, OP_INQUIRY, NULL, 0);
     h.inquiring = INQUIRY_PENDING;
     on_event(&h, refused, sizeof refused);
-    CHECK(!h.inquiry_live && h.inquiring == INQUIRY_BUSY);
+    radio_cmd cmds[RADIO_CMD_MAX];
+    CHECK(h.inquiring == INQUIRY_BUSY && host_goodbye(&h, cmds) == 1 && cmds[0].op == OP_DISCONNECT);
     CHECK(host_pause_status(&h, tick) == PAUSE_SEARCH);
     tick = 60000;
-    h.inquiring = INQUIRY_IDLE;
+    h.inquiring = search_decide(h.inquiring, SEARCH_EXPIRE).next;
     CHECK(host_pause_status(&h, tick) == PAUSE_AVAILABLE);
     /* Another Pair cannot overwrite a submitted or accepted round. */
     search_submitted(&h, OP_INQUIRY, NULL, 0);
@@ -230,7 +453,7 @@ static void count_input(void *ctx, int slot, const pad_state *st)
     counts[slot]++;
 }
 
-static void pause_split_reports(void)
+static void regression_split_report_replay(void)
 {
     /* Review's Classic interrupt report and a second, LE ATT notification.
      * Both have the same four missing bytes, none carrying Cross or LX. */
@@ -303,7 +526,6 @@ static void deliver_event(void *ctx, const uint8_t *ev, int len)
 static void expect_pause_refused(host_t *h)
 {
     CHECK(!host_request_pause(h) && !host_pausing(h));
-    h->pause_requested = 0;
 }
 
 static void pause_admission(void)
@@ -337,7 +559,7 @@ static void pause_admission(void)
     on_event(&h, (const unsigned char[]){1,1,0}, 3);
     expect_pause_refused(&h);
     on_event(&h, (const unsigned char[]){14,4,1,2,4,0}, 6);
-    CHECK(!h.inquiry_live && !h.cancel_pending);
+    CHECK(h.inquiring == INQUIRY_IDLE && !h.cancel_pending);
     /* An old Cancel completion cannot end a newer inquiry. */
     search_submitted(&h, OP_INQUIRY_CANCEL, NULL, 0);
     search_submitted(&h, OP_INQUIRY, NULL, 0);
@@ -375,11 +597,11 @@ static void pause_admission(void)
     evstream_feed(&rx.es, prefix, sizeof prefix, 1000, deliver_event, &h);
     CHECK(host_pause_status(&h, 1000) == PAUSE_RECEIVING);
     CHECK(!usb_rx_pause(&rx) && rx.es.len == 3);
-    CHECK(radio_pause_decide(h.pause_requested, host_pause_status(&h, 1000) == PAUSE_AVAILABLE,
+    CHECK(radio_pause_decide(host_pausing(&h), host_pause_status(&h, 1000) == PAUSE_AVAILABLE,
                              0, 0, 1000) == PAUSE_IDLE);
 }
 
-static void pause_inquiry_data(void)
+static void regression_nonzero_inquiry_tail(void)
 {
     const unsigned char disconnect[] = {5,4,0,1,0,0x13};
     for (int variant = 0; variant < 4; variant++) {
@@ -414,7 +636,7 @@ static void pause_inquiry_data(void)
     }
 }
 
-static void pause_split_inquiry(void)
+static void regression_zero_inquiry_tail(void)
 {
     unsigned char inquiry[257] = {0x2f,255,1,1,2,3,4,5,6,2,0,8,5,0,0,0,0,2,8,'X'};
     const unsigned char disconnect[] = {5,4,0,1,0,0x13};
@@ -1518,16 +1740,18 @@ int main(void)
     test_orphan_key_fragment();
     continuous_and_diagnostics();
     paused_link();
-    pause_split_reports();
+    regression_split_report_replay();
     pause_admission();
-    pause_inquiry_data();
-    pause_split_inquiry();
+    regression_nonzero_inquiry_tail();
+    regression_zero_inquiry_tail();
     test_fragment_discovery_echo();
     test_key_trace();
     fresh_key_retry();
     opening_stop_table();
     inquiry_ownership_table();
-    inquiry_expiry_table();
+    regression_late_inquiry_refusal();
+    search_cells();
+    regression_missed_complete_renewed_pair();
     stop_during_first_wait();
     disconnect_table();
     check_failure_table();

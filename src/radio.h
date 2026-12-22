@@ -3,6 +3,28 @@
 
 int may_continue(int stop, int web_stop, int power);
 int inquiry_status_owned(int own_pending, unsigned opcode);
+
+/* Timed Pair window and independent USB/LE gates are inputs. An
+ * unconfirmed end permits discovery, never a pause on its own. */
+typedef enum {
+    INQUIRY_IDLE, INQUIRY_PENDING, INQUIRY_ACTIVE, INQUIRY_BUSY,
+    CANCEL_PENDING, CANCEL_ACTIVE, CANCEL_FINISHED,
+    UNCONFIRMED_PENDING, UNCONFIRMED_ACTIVE, RECHECK_PENDING, CANCEL_RECHECK,
+    RECHECK_BUSY, SEARCH_DRAIN, SEARCH_PAUSED, SEARCH_STOPPED, SEARCH_STATES
+} search_state;
+typedef enum {
+    SEARCH_PAIR, SEARCH_TICK, SEARCH_SENT, SEARCH_ACCEPT, SEARCH_REFUSE,
+    SEARCH_BUSY, SEARCH_COMPLETE, SEARCH_EXPIRE, SEARCH_CANCEL_SENT,
+    SEARCH_CANCEL_OK, SEARCH_CANCEL_FAIL, SEARCH_PAUSE, SEARCH_QUIET,
+    SEARCH_VETO, SEARCH_RESUME, SEARCH_STOP, SEARCH_STALE, SEARCH_CANCEL_LATE,
+    SEARCH_EVENTS
+} search_event;
+typedef enum {
+    SEARCH_IGNORE, SEARCH_ARM, SEARCH_SEND, SEARCH_CANCEL, SEARCH_DENY,
+    SEARCH_CHANGE
+} search_action;
+typedef struct { search_state next; search_action action; } search_step;
+search_step search_decide(search_state state, search_event event);
 typedef enum { OPEN_ABORT, OPEN_RETRY, OPEN_PUBLISH, OPEN_RELEASE } open_action;
 open_action opening_result(int running, int opened);
 

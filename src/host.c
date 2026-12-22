@@ -49,7 +49,7 @@ static int apply_read_plan(host_t *h)
     radio_reads_out plan = radio_reads_decide((radio_reads_in){
         .open = !h->dead, .closing = h->closing, .paused = h->pause_drain || h->pause_started });
     return h->hci.ops->set_reads(h->hci.ctx, plan.events, plan.acl, plan.events ? LONG_MAX : 0,
-                                 plan.events ? "continuous" : h->pause_requested ? "pause" : "closed");
+                                 plan.events ? "continuous" : host_pausing(h) ? "pause" : "closed");
 }
 
 static void log_hex(const char *what, unsigned op, const unsigned char *p, int len, int visible)
@@ -86,22 +86,41 @@ int command_admitted(host_t *h, const link_t *setup, const link_t *page)
     return fresh_admission(h, page, now_ms(), 0) == FRESH_PAGE;
 }
 
-/* The pairing loop clears its intent on submission, not confirmation.
- * Keep the pause interlock separate from that scheduling state. */
+static search_action advance_search(host_t *h, search_event event)
+{
+    search_step step = search_decide(h->inquiring, event);
+    h->inquiring = step.next;
+    return step.action;
+}
+
+/* Preview the overdue transition. Only a real submission transfers
+ * ownership; a read-admission failure must leave a late Cancel usable. */
+static search_state inquiry_origin(const host_t *h, long now)
+{
+    if (h->cancel_pending && now - h->cancel_at >= 2000)
+        return search_decide(h->inquiring, SEARCH_CANCEL_LATE).next;
+    return h->inquiring;
+}
+
+/* Count replies separately from permission to search. A lost reply
+ * can veto Pause, but must not disable the next Pair. */
 void search_submitted(host_t *h, unsigned op, const unsigned char *params, int len)
 {
     if (op == OP_INQUIRY) {
-        h->inquiry_live = INQUIRY_SENT;
-        h->cancel_latest = 0;
+        long now = now_ms();
+        search_state origin = inquiry_origin(h, now);
+        if (origin == UNCONFIRMED_PENDING) h->retired_statuses++;
+        h->inquiring = search_decide(origin, SEARCH_SENT).next;
+        h->inq_started = now;
     }
     if (op == OP_INQUIRY_CANCEL) {
         h->cancel_pending++;
-        h->cancel_latest = 1;
+        h->cancel_at = now_ms();
+        advance_search(h, SEARCH_CANCEL_SENT);
     }
     if (op == OP_LE_SET_SCAN_ENABLE && len == 2) {
         h->scan_pending++;
-        h->scan_enable = params[0] != 0;
-        if (h->scan_enable) h->scan_live = 1;
+        h->scan_state = params[0] ? SCAN_ON : SCAN_DISABLING;
     }
 }
 
@@ -119,9 +138,8 @@ static enum submission submit_cmd(host_t *h, unsigned op, const void *p, int len
     if (len >= 6 && (op == OP_IO_CAP_REPLY || op == OP_USER_CONFIRM_REPLY ||
                      op == OP_LINK_KEY_REPLY || op == OP_LINK_KEY_NEG_REPLY || op == OP_PIN_CODE_REPLY))
         setup_link = link_by_addr(h, p);
-    /* Inquiry statuses carry no generation. Do not replace the owner
-     * while an earlier Inquiry can still be running or awaiting status. */
-    if (op == OP_INQUIRY && h->inquiry_live) return NOT_SENT;
+    if (op == OP_INQUIRY && search_decide(inquiry_origin(h, now_ms()), SEARCH_TICK).action != SEARCH_SEND)
+        return NOT_SENT;
     if (setup_link && setup_expired(setup_link, now_ms())) return NOT_SENT;
     if (result_link) {
         long until = now_ms() + (result_link->le ? 4000 : T_SETUP_TIMEOUT);
@@ -1299,7 +1317,13 @@ static int send_io_cap_reply(host_t *h, const unsigned char *addr)
 
 static int owns_inquiry(const host_t *h)
 {
-    return h->inquiring == INQUIRY_PENDING || h->inquiring == INQUIRY_ACTIVE;
+    return search_decide(h->inquiring, SEARCH_EXPIRE).action == SEARCH_CANCEL;
+}
+
+static void end_inquiry(host_t *h)
+{
+    if (advance_search(h, SEARCH_EXPIRE) == SEARCH_CANCEL)
+        send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
 }
 
 static link_t *prepare_call(host_t *h, const unsigned char *rec, unsigned long reuse)
@@ -1378,8 +1402,7 @@ static void pair_with(host_t *h, link_t *l)
     unsigned char p[13];
     const unsigned char *rec = h->last_call;
     if (!l) return;
-    if (owns_inquiry(h)) send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
-    h->inquiring = 0;
+    end_inquiry(h);
 
     memcpy(p, rec, 6);
     put16(p + 6, 0xCC18);               /* DM1..DH5 */
@@ -1713,33 +1736,27 @@ static int accepts_security(const link_t *l)
     return l && !l->disconnecting && !setup_expired(l, now_ms());
 }
 
-static void inquiry_answer(host_t *h, unsigned status)
+static void inquiry_answer(host_t *h, unsigned op, unsigned status)
 {
-    /* Same-opcode statuses arrive in submission order. A Cancel can
-     * settle the live search before its status reaches this reader. */
-    if (h->cancelled_statuses) {
-        h->cancelled_statuses--;
+    if (!inquiry_status_owned(h->inquiring != INQUIRY_IDLE || h->retired_statuses, op)) return;
+    if (h->retired_statuses) {
+        h->retired_statuses--;
+        advance_search(h, SEARCH_STALE);
         return;
     }
+    search_event event = !status ? SEARCH_ACCEPT : status == 0x0C ? SEARCH_BUSY : SEARCH_REFUSE;
+    if (advance_search(h, event) == SEARCH_IGNORE) return;
     log_line("inquiry: controller answered (status=0x%02x)", status);
-    h->inquiry_live = status ? INQUIRY_ENDED : INQUIRY_ACCEPTED;
-    /* Expiry already retired the schedule. Don't restart it or touch Cancel. */
-    if (h->inquiring != INQUIRY_PENDING) return;
-    if (status == 0x0C) {
-        h->inquiring = INQUIRY_BUSY;
+    if (h->inquiring == INQUIRY_BUSY || h->inquiring == RECHECK_BUSY)
         h->inq_started = now_ms();
-    } else {
-        h->inquiring = status ? INQUIRY_IDLE : INQUIRY_ACTIVE;
-    }
 }
 
 static void cancel_answer(host_t *h, unsigned status)
 {
-    if (!h->cancel_pending) return;
-    h->cancel_pending--;
-    if (h->cancel_pending || !h->cancel_latest || status) return;
-    if (h->inquiry_live == INQUIRY_SENT) h->cancelled_statuses++;
-    h->inquiry_live = INQUIRY_ENDED;
+    if (!h->cancel_pending || --h->cancel_pending) return;
+    if (!status && (h->inquiring == CANCEL_PENDING || h->inquiring == CANCEL_RECHECK))
+        h->retired_statuses++;
+    advance_search(h, status ? SEARCH_CANCEL_FAIL : SEARCH_CANCEL_OK);
 }
 
 void on_event(host_t *h, const unsigned char *ev, int len)
@@ -1763,17 +1780,15 @@ void on_event(host_t *h, const unsigned char *ev, int len)
     switch (ev[0]) {
     case 0x01:  /* Inquiry Complete */
         if (len != 3 || ev[1] != 1) break;
-        h->inquiry_live = INQUIRY_ENDED;
-        if (!h->inquiring) break;
+        if (advance_search(h, SEARCH_COMPLETE) == SEARCH_IGNORE) break;
         log_line("inquiry: finished");
         /* Something is always in range (at home, a TV at least): a whole
          * round with nothing heard means the radio is busy elsewhere. The
          * page scan is looked at again at once instead of in a few seconds. */
-        if (h->inquiring && ev[2] == 0 && h->round_heard == 0 && now_ms() < h->pair_until) {
+        if (ev[2] == 0 && h->round_heard == 0 && now_ms() < h->pair_until) {
             log_line("inquiry: nothing at all heard in a whole round: radio busy, or nothing in range (page scan checked again)");
             h->ps_check_at = 0;
         }
-        h->inquiring = 0;
         break;
 
     case 0x02:  /* Inquiry Result: addr, scan mode, 2 reserved, class, clock */
@@ -1945,12 +1960,11 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         if (len == 6 && ev[1] == 4) {
             unsigned op = le16(ev + 3);
             if (op == OP_INQUIRY_CANCEL) cancel_answer(h, ev[5]);
-            if (ev[5] && inquiry_status_owned(h->inquiry_live == INQUIRY_SENT ||
-                h->inquiring == INQUIRY_PENDING || h->cancelled_statuses, op))
-                inquiry_answer(h, ev[5]);
+            if (ev[5]) inquiry_answer(h, op, ev[5]);
             if (op == OP_LE_SET_SCAN_ENABLE && h->scan_pending) {
                 h->scan_pending--;
-                if (!h->scan_pending && !ev[5]) h->scan_live = h->scan_enable;
+                if (!h->scan_pending && !ev[5] && h->scan_state == SCAN_DISABLING)
+                    h->scan_state = SCAN_OFF;
             }
         }
         if (len >= 5 && le16(ev + 3) == OP_INQUIRY &&
@@ -1984,9 +1998,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         if (len == 6 && ev[1] == 4) {
             unsigned op = le16(ev + 4);
             if (op == OP_INQUIRY_CANCEL && ev[2]) cancel_answer(h, ev[2]);
-            if (inquiry_status_owned(h->inquiry_live == INQUIRY_SENT ||
-                h->inquiring == INQUIRY_PENDING || h->cancelled_statuses, op))
-                inquiry_answer(h, ev[2]);
+            inquiry_answer(h, op, ev[2]);
         }
         if (len >= 6 && le16(ev + 4) == 0x200D) {     /* LE: its own handling */
             le_on_create_status(h, ev[2]);
@@ -2301,8 +2313,6 @@ static void start_inquiry(host_t *h)
 
     if (send_cmd(h, OP_INQUIRY, inq, 5)) {
         h->round_heard = 0;
-        h->inquiring = INQUIRY_PENDING;
-        h->inq_started = now_ms();
         log_line("inquiry: started");
     } else {
         static int fails;
@@ -2459,14 +2469,18 @@ static int has_pad(const host_t *h)
     return 0;
 }
 
-int host_pausing(const host_t *h) { return h && h->pause_requested; }
+int host_pausing(const host_t *h)
+{
+    return h && (h->inquiring == SEARCH_DRAIN || h->inquiring == SEARCH_PAUSED);
+}
 
 pause_status host_pause_status(const host_t *h, long now)
 {
     if (!h || h->opening || h->closing || h->dead || !has_pad(h)) return PAUSE_NO_PAD;
     if ((h->ev.pair_request && *h->ev.pair_request) || h->pair_pending_s ||
-        pairing_busy(h, now) || h->fresh.due || h->inquiring || h->inquiry_live ||
-        h->cancel_pending || h->le_scanning || h->scan_live || h->scan_pending)
+        pairing_busy(h, now) || h->fresh.due ||
+        (!host_pausing(h) && search_decide(h->inquiring, SEARCH_PAUSE).action == SEARCH_DENY) ||
+        h->cancel_pending || h->le_scanning || h->scan_state != SCAN_OFF || h->scan_pending)
         return PAUSE_SEARCH;
     if (h->reply_waits || (h->hci.rx && !usb_rx_can_pause(h->hci.rx))) return PAUSE_RECEIVING;
     for (int i = 0; i < HOST_MAX_PADS; i++)
@@ -2479,8 +2493,7 @@ int host_request_pause(host_t *h)
 {
     /* The web server also runs inside synchronous waits. Only latch here. */
     if (host_pausing(h) || host_pause_status(h, now_ms()) != PAUSE_AVAILABLE) return 0;
-    h->pause_requested = 1;
-    return 1;
+    return advance_search(h, SEARCH_PAUSE) == SEARCH_CHANGE;
 }
 
 /* Move absolute host clocks together. Zero means unset, -1 means exhausted. */
@@ -2493,6 +2506,7 @@ static void shift_timers(long delta, long **timers, size_t n)
 void pause_transition(host_t *h, pause_action action, long now)
 {
     if (action == PAUSE_BEGIN) {
+        if (advance_search(h, SEARCH_QUIET) != SEARCH_CHANGE) return;
         h->pause_started = now;
         h->pause_until = now + 60000;
         for (int i = 0; i < HOST_MAX_PADS; i++) {
@@ -2505,7 +2519,7 @@ void pause_transition(host_t *h, pause_action action, long now)
         }
         return;
     }
-    if (action != PAUSE_END) return;
+    if (action != PAUSE_END || advance_search(h, SEARCH_RESUME) != SEARCH_CHANGE) return;
     long delta = now - h->pause_started;
     long *host[] = { &h->pair_until, &h->search_started, &h->inq_started, &h->defer_at,
         &h->repage_at, &h->fresh.due, &h->fresh.expires, &h->check_at, &h->t_scan,
@@ -2525,7 +2539,6 @@ void pause_transition(host_t *h, pause_action action, long now)
             &l->ctrl.t_cfg, &l->ctrl.retry_at, &l->intr.t_state, &l->intr.t_cfg, &l->intr.retry_at };
         shift_timers(delta, link, sizeof link / sizeof *link);
     }
-    h->pause_requested = 0;
     h->pause_started = h->pause_until = 0;
     log_line("DualSense pause: ended");
 }
@@ -2536,7 +2549,7 @@ void host_poll(host_t *h, int timeout_ms)
     int i, linking = 0;
 
     if (!h) return;                     /* no Bluetooth: nothing to do */
-    if (h->pause_requested) {
+    if (host_pausing(h)) {
         if (!host_running(h)) return;
         now = now_ms();
         pause_action action = radio_pause_decide(1, host_pause_status(h, now) == PAUSE_AVAILABLE,
@@ -2560,9 +2573,9 @@ void host_poll(host_t *h, int timeout_ms)
             }
         }
         if (action != PAUSE_WAIT) h->pause_drain = 0;
-        if (action == PAUSE_IDLE) h->pause_requested = 0;
+        if (action == PAUSE_IDLE) advance_search(h, SEARCH_VETO);
         pause_transition(h, action, now);
-        if (h->pause_requested) {
+        if (host_pausing(h)) {
             if (timeout_ms > 0) usleep(1000 * timeout_ms);
             return;
         }
@@ -2622,10 +2635,8 @@ void host_poll(host_t *h, int timeout_ms)
     /* The end-of-inquiry event can be lost on the way (another reader of the
      * chip's events takes a piece of it): an inquiry lasts about 10 s, so one
      * that has gone on for 14 s is over, and the search must carry on. */
-    if (h->inquiring && now - h->inq_started > (long)g_tune.inq_len * 1280 + 4000) {
-        if (owns_inquiry(h)) send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
-        h->inquiring = 0;
-    }
+    if (now - h->inq_started > (long)g_tune.inq_len * 1280 + 4000)
+        end_inquiry(h);
     if (h->defer_at && now >= h->pair_until) {
         log_line("inquiry: pending candidate expired with the search window");
         h->defer_at = 0;
@@ -2656,11 +2667,11 @@ void host_poll(host_t *h, int timeout_ms)
         log_line("pairing: the pause for the system is over");
         host_pair(h, s);
     }
-    if (now < h->pair_until && !h->inquiring && !h->inquiry_live && !linking &&
-        !h->repage_at && !h->fresh.due) start_inquiry(h);
-    if (now >= h->pair_until && h->inquiring) {
-        if (owns_inquiry(h)) send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
-        h->inquiring = 0;
+    if (now >= h->pair_until) {
+        end_inquiry(h);
+    } else if (!linking && !h->repage_at && !h->fresh.due) {
+        if (search_decide(inquiry_origin(h, now), SEARCH_TICK).action == SEARCH_SEND)
+            start_inquiry(h);
     }
     apply_read_plan(h);
 }
@@ -2669,7 +2680,7 @@ int host_pair(host_t *h, int seconds)
 {
     long now = now_ms();
 
-    if (!host_running(h)) return 0;
+    if (!host_running(h) || advance_search(h, SEARCH_PAIR) != SEARCH_ARM) return 0;
     /* A fresh request or cancellation must not inherit an old candidate. */
     h->search++;
     h->fresh = (fresh_retry){0};
@@ -2745,7 +2756,7 @@ int host_pause_left(const host_t *h)
         left = h->pause_until - now_ms();
         return left > 0 ? (int)((left + 999) / 1000) : 0;
     }
-    if (h->pause_requested) return 0;
+    if (host_pausing(h)) return 0;
     if (!yielding(h, now_ms())) return 0;
     left = T_YIELD - (now_ms() - h->yield_at);
     return left > 0 ? (int)((left + 999) / 1000) : 0;
@@ -3004,6 +3015,7 @@ void host_close(host_t *h)
     if (h->pause_until) log_line("DualSense pause: ended (Stop)");
     if (h->hci.ops->stop_reads) h->hci.ops->stop_reads(h->hci.ctx);
     n = host_goodbye(h, cmds);
+    advance_search(h, SEARCH_STOP);
     for (i = 0; i < n && now_ms() < deadline; i++) {
         int ok;
 
