@@ -3,6 +3,28 @@
 
 int may_continue(int stop, int web_stop, int power);
 int inquiry_status_owned(int own_pending, unsigned opcode);
+
+/* Timed Pair window and independent USB/LE gates are inputs. An
+ * unconfirmed end permits discovery, never a pause on its own. */
+typedef enum {
+    INQUIRY_IDLE, INQUIRY_PENDING, INQUIRY_ACTIVE, INQUIRY_BUSY,
+    CANCEL_PENDING, CANCEL_ACTIVE, CANCEL_FINISHED,
+    UNCONFIRMED_PENDING, UNCONFIRMED_ACTIVE, RECHECK_PENDING, CANCEL_RECHECK,
+    RECHECK_BUSY, SEARCH_DRAIN, SEARCH_PAUSED, SEARCH_STOPPED, SEARCH_STATES
+} search_state;
+typedef enum {
+    SEARCH_PAIR, SEARCH_TICK, SEARCH_SENT, SEARCH_ACCEPT, SEARCH_REFUSE,
+    SEARCH_BUSY, SEARCH_COMPLETE, SEARCH_EXPIRE, SEARCH_CANCEL_SENT,
+    SEARCH_CANCEL_OK, SEARCH_CANCEL_FAIL, SEARCH_PAUSE, SEARCH_QUIET,
+    SEARCH_VETO, SEARCH_RESUME, SEARCH_STOP, SEARCH_STALE, SEARCH_CANCEL_LATE,
+    SEARCH_EVENTS
+} search_event;
+typedef enum {
+    SEARCH_IGNORE, SEARCH_ARM, SEARCH_SEND, SEARCH_CANCEL, SEARCH_DENY,
+    SEARCH_CHANGE
+} search_action;
+typedef struct { search_state next; search_action action; } search_step;
+search_step search_decide(search_state state, search_event event);
 typedef enum { OPEN_ABORT, OPEN_RETRY, OPEN_PUBLISH, OPEN_RELEASE } open_action;
 open_action opening_result(int running, int opened);
 
@@ -53,6 +75,7 @@ typedef struct {
     unsigned used_links;
     long now, yield_until;
     long own_until, reply_until, output_until, reconnect_until;
+    int paused;
 } radio_reads_in;
 
 typedef enum {
@@ -78,6 +101,9 @@ typedef struct {
 } radio_reads_out;
 
 radio_reads_out radio_reads_decide(radio_reads_in in);
+
+typedef enum { PAUSE_IDLE, PAUSE_BEGIN, PAUSE_WAIT, PAUSE_END } pause_action;
+pause_action radio_pause_decide(int requested, int connected, long started, long until, long now);
 
 typedef enum {
     RADIO_READ_NONE, RADIO_READ_START, RADIO_READ_STOP, RADIO_READ_WAIT

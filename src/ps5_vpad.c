@@ -586,6 +586,16 @@ void vpad_update(int slot, const pad_state *st)
     send_frame(slot, st);
 }
 
+void vpad_neutral(int slot)
+{
+    pad_state neutral;
+    if (!vpad_live(slot)) return;
+    g_slot[slot].ps_active = 0;
+    g_slot[slot].ps_until = 0;
+    pad_state_reset(&neutral);
+    vpad_update(slot, &neutral);
+}
+
 /* Holds PS on a virtual pad for `ms`, as pressing the PS button on the pad
  * would: the console hands the pad over to its user, or opens its menu. */
 int vpad_press_ps(int slot, int ms)

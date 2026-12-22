@@ -146,13 +146,14 @@ pre { margin: 12px 0 0; max-height: 360px; overflow: auto; font-size: 12px; colo
 .empty { color: var(--dim); font-size: 14px; padding: 6px 0; }
 /* ---- narrow screens: the side bar becomes a top bar ---- */
 @media (max-width: 760px) {
-  .shell { grid-template-columns: 1fr; }
+  .shell { grid-template-columns: minmax(0, 1fr); }
   .side { position: static; height: auto; padding: 12px; flex-direction: column; }
   .nav { flex-direction: row; overflow-x: auto; }
   .nav button { width: auto; flex: none; padding: 9px 12px; font-size: 12px; }
   .side .grow { display: none; }
   main { padding: 16px; }
-  .pairbox { grid-template-columns: 1fr; justify-items: center; text-align: center; }
+  .pairbox { grid-template-columns: minmax(0, 1fr); justify-items: center; text-align: center; }
+  .pairbox > div { max-width: 100%; }
   .pairbox .row { justify-content: center; }
 }
 </style>
@@ -196,9 +197,11 @@ pre { margin: 12px 0 0; max-height: 360px; overflow: auto; font-size: 12px; colo
           <div id="prog" class="prog" hidden><b id="progbar"></b></div>
           <div class="row" style="margin-top:6px">
             <button id="pair" class="solid" data-t="pairbtn"></button>
+            <button id="pause" aria-describedby="pauseReason" hidden></button>
           </div>
-          <div class="hint" style="margin-top:14px" data-t="dsrule"></div>
-          <div class="hint" style="margin-top:14px" data-t="pairintro" data-html="1"></div>
+          <div id="pauseReason" class="hint" role="status" hidden></div>
+          <div id="dsrule" class="hint" style="margin-top:14px" data-t="dsrule"></div>
+          <div id="pairintro" class="hint" style="margin-top:14px" data-t="pairintro" data-html="1"></div>
         </div>
       </div>
     </div>
@@ -1086,6 +1089,7 @@ $("dlgcancel").onclick = async () => {        /* the combination there was, or n
  * pause for the DualSense (blue), Bluetooth down (red). Bars instead of
  * seconds: the longest value seen is the full bar. */
 let barMax = { search: 0, pause: 0 };
+let pauseRetryUntil = 0;
 function radar(s) {
   const pause = Math.max(s.pairwait || 0, s.pause || 0);
   const mode = s.bluetooth === "failed" ? "fail" : pause > 0 ? "pause" : s.pairing > 0 ? "search" : "idle";
@@ -1095,7 +1099,23 @@ function radar(s) {
   st.className = "pairstate " + mode;
   st.textContent = mode === "fail" ? L.btna : mode === "pause" ? L.radpause : mode === "search" ? L.radsearch
     : (s.pads && s.pads.length ? L.radpads(s.pads.length) : L.radidle);
-  $("pairinfo").textContent = mode === "pause" ? L.radpausehint : mode === "search" ? L.radsearchhint : mode === "fail" ? "" : L.idle;
+  const paused = mode === "pause";
+  if (paused) st.textContent += " · " + left + " s";
+  $("pause").textContent = lang === "es" ? "Pausar para el DualSense (60 s)" : "Pause for DualSense (60 s)";
+  $("pause").hidden = s.bluetooth !== "ok" || !s.pads.length || paused;
+  const searching = s.pauseBlock === "search" || s.pairing > 0;
+  const waiting = searching || !!s.pauseBlock || Date.now() < pauseRetryUntil;
+  $("pause").disabled = waiting || paused;
+  $("pauseReason").hidden = $("pause").hidden || !waiting;
+  $("pauseReason").textContent = searching
+    ? (lang === "es" ? "Disponible cuando termine la búsqueda." : "Available when the search ends.")
+    : (lang === "es" ? "Bluetooth ocupado. Vuelve a intentarlo." : "Bluetooth is busy. Try again.");
+  $("dsrule").hidden = paused;
+  $("pairintro").hidden = paused;
+  $("pairinfo").textContent = paused
+    ? (lang === "es" ? "Los demás mandos quedan congelados. WhateverPad se reanudará automáticamente."
+                     : "Other controllers are frozen. WhateverPad will resume automatically.")
+    : mode === "search" ? L.radsearchhint : mode === "fail" ? "" : L.idle;
   const prog = $("prog");
   if (mode === "search" || mode === "pause") {
     if (left > barMax[mode]) barMax[mode] = left;
@@ -1129,7 +1149,7 @@ async function refresh() {
     $("btfail").hidden = s.bluetooth !== "failed";
     $("btreason").textContent = s.reason || "";
     if (s.bluetooth === "trying") $("status").textContent = L.starting;
-    $("pair").disabled = s.pairing > 0 || s.pairwait > 0 || (s.bluetooth !== "ok" && s.bluetooth !== "off");
+    $("pair").disabled = s.pause > 0 || s.pairing > 0 || s.pairwait > 0 || (s.bluetooth !== "ok" && s.bluetooth !== "off");
     const saved = s.bluetooth === "off" && Number.isInteger(s.saved) && s.saved > 0 ? L.saved(s.saved) : undefined;
     renderPads(s.pads, saved);
     renderPaired(s.paired, s.pads, saved);
@@ -1141,6 +1161,12 @@ async function refresh() {
 
 $("retry").onclick = async () => { try { await api("POST", "/api/retry"); } catch (e) {} refresh(); };
 $("pair").onclick = async () => { try { await api("POST", "/api/pair"); } catch (e) {} refresh(); };
+$("pause").onclick = async () => {
+  $("pause").disabled = true;
+  try { await api("POST", "/api/pause"); }
+  catch (e) { pauseRetryUntil = Date.now() + 2000; }
+  refresh();
+};
 $("exit").onclick = () => {
   /* Only leaves the page: WhateverPad PS5 keeps running. Browsers refuse to close a page they did
      not open from a script, so fall back to going back, then say how to leave. */

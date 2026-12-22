@@ -2,6 +2,7 @@
 #include "../src/evstream.h"
 #include "../src/hci_diag.h"
 #include "../src/usb_desc.h"
+#include "../src/usb_rx.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -147,6 +148,81 @@ static void test_evstream(void)
     CHECK(es.len < (int)sizeof es.buf);
 }
 
+static void enqueue_event(void *ctx, const uint8_t *event, int len)
+{
+    ring_put(ctx, event, len);
+}
+
+static void test_pause_buffers(void)
+{
+    usb_rx rx = {0};
+    unsigned char out[32];
+    /* One complete event and a partial inquiry share the last completion. */
+    unsigned char events[6+256] = {0x0f,4,0,1,1,4, 0x2f,255,1,1,2,3,4,5,6,2};
+    unsigned char resumed[] = {0, 5,4,0,1,0,0x13};
+    unsigned char bulk[] = {1,0x20,2,0,9,8, 2,0x20,3,0,7,6,5};
+    evstream_feed(&rx.es, events, sizeof events, 10, enqueue_event, &rx.events);
+    CHECK(rx.events.count == 1 && rx.es.len == 256);
+    /* Only 11 bytes transferred: bytes 11 and 12 are old USB buffer contents. */
+    CHECK(usb_acl_feed(&rx.acl, bulk, 11) == 1 && rx.acl.count == 1);
+    CHECK(!usb_rx_pause(&rx) && rx.es.len == 256 && rx.acl.count == 1);
+    evstream_feed(&rx.es, resumed, 1, 11, enqueue_event, &rx.events);
+    CHECK(!rx.es.len && rx.events.count == 2);
+    CHECK(ring_get(&rx.events, out, sizeof out) == 6 && !memcmp(out, events, 6));
+    CHECK(rx.events.len[rx.events.head] == 257);
+    unsigned char complete[257];
+    CHECK(ring_get(&rx.events, complete, sizeof complete) == 257);
+    CHECK(!memcmp(complete, events+6, 256) && complete[256] == 0);
+    CHECK(!usb_rx_pause(&rx)); /* truncated L2CAP header still waiting for dispatch */
+    CHECK(ring_get(&rx.acl, out, sizeof out) == 6);
+    unsigned char whole[] = {1,32,5,0, 1,0,66,0,0xa1};
+    CHECK(usb_acl_feed(&rx.acl, whole, sizeof whole) == 1);
+    evstream_feed(&rx.es, events, 6, 12, enqueue_event, &rx.events);
+    CHECK(usb_rx_pause(&rx));
+    CHECK(!rx.es.len && !ring_get(&rx.acl, out, sizeof out));
+    CHECK(!usb_acl_feed(&rx.acl, bulk+11, 2));
+    CHECK(usb_acl_feed(&rx.acl, bulk+6, 7) == 1);
+    CHECK(ring_get(&rx.acl, out, sizeof out) == 7 && !memcmp(out, bulk+6, 7));
+    /* Complete events stay queued across an admitted pause. */
+    evstream_feed(&rx.es, resumed+1, 6, 60012, enqueue_event, &rx.events);
+    CHECK(ring_get(&rx.events, out, sizeof out) == 6 && !memcmp(out, events, 6));
+    CHECK(ring_get(&rx.events, out, sizeof out) == 6 && !memcmp(out, resumed+1, 6));
+    CHECK(!rx.events.count && !rx.es.len);
+
+    /* Even a split new header must survive. */
+    CHECK(usb_rx_pause(&rx));
+    evstream_feed(&rx.es, resumed+1, 1, 120100, enqueue_event, &rx.events);
+    evstream_feed(&rx.es, resumed+2, 5, 120101, enqueue_event, &rx.events);
+    CHECK(ring_get(&rx.events, out, sizeof out) == 6 && !memcmp(out, resumed+1, 6));
+
+    /* 65 bytes outstanding: keep reading, including a coalesced disconnect. */
+    evstream_feed(&rx.es, events+6, 192, 120102, enqueue_event, &rx.events);
+    CHECK(!usb_rx_pause(&rx));
+    evstream_feed(&rx.es, events+198, 16, 120103, enqueue_event, &rx.events);
+    CHECK(!usb_rx_pause(&rx) && rx.es.len == 208);
+    evstream_feed(&rx.es, events+214, 48, 120104, enqueue_event, &rx.events);
+    CHECK(!usb_rx_pause(&rx) && rx.es.len == 256);
+    evstream_feed(&rx.es, resumed, sizeof resumed, 120105, enqueue_event, &rx.events);
+    CHECK(ring_get(&rx.events, complete, sizeof complete) == 257);
+    CHECK(ring_get(&rx.events, out, sizeof out) == 6 && !memcmp(out, resumed+1, 6));
+    CHECK(!rx.events.count && !rx.es.len);
+    CHECK(usb_rx_pause(&rx));
+    evstream_feed(&rx.es, resumed+1, 6, 180105, enqueue_event, &rx.events);
+    CHECK(ring_get(&rx.events, out, sizeof out) == 6 && !memcmp(out, resumed+1, 6));
+    CHECK(!rx.events.count && !rx.es.len);
+
+    /* Refuse even at one header byte. A later clean pause still works. */
+    evstream_feed(&rx.es, resumed+1, 1, 180106, enqueue_event, &rx.events);
+    CHECK(!usb_rx_pause(&rx) && rx.es.len == 1);
+    evstream_feed(&rx.es, resumed+2, 5, 180107, enqueue_event, &rx.events);
+    CHECK(ring_get(&rx.events, out, sizeof out) == 6 && !memcmp(out, resumed+1, 6));
+    CHECK(usb_rx_pause(&rx));
+    evstream_feed(&rx.es, events+6, 256, 240107, enqueue_event, &rx.events);
+    CHECK(!rx.events.count && rx.es.len == 256);
+    evstream_feed(&rx.es, resumed, 1, 240108, enqueue_event, &rx.events);
+    CHECK(rx.events.count == 1 && rx.events.len[rx.events.head] == 257 && !rx.es.len);
+}
+
 static void test_key_diagnostics(void)
 {
     /* D: synthetic command/event headers, address, marker key and truncations.
@@ -192,6 +268,7 @@ int main(void)
 {
     test_descriptor();
     test_evstream();
+    test_pause_buffers();
     test_key_diagnostics();
     printf(g_fail ? "%d check(s) failed\n" : "all usb checks passed\n", g_fail);
     return g_fail != 0;

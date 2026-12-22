@@ -52,6 +52,7 @@ typedef struct {
     void *ctx;
     /* Diagnostics only. A shared byte stream cannot attest event boundaries. */
     int framed_events;
+    const struct usb_rx *rx;  /* live receive queues; owned by the USB transport */
 } hci_t;
 
 #endif

@@ -1,4 +1,4 @@
-#include "evstream.h"
+#include "usb_rx.h"
 #include "hci_diag.h"
 #include "hci_usb.h"
 #include "log.h"
@@ -14,6 +14,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -42,14 +43,6 @@ static const char *const k_nodes[] = { "/dev/ugen0.2", "/dev/ugen0.3", "/dev/uge
 #define X_ACL_OUT2  (X_ACL_OUT + 1)     /* the chip's second bulk OUT, tried if the first never finishes */
 #define N_XFER      (X_ACL_OUT2 + 1)
 
-#define RING        64
-
-typedef struct {
-    unsigned char pkt[RING][HCI_PKT_MAX];
-    int len[RING];
-    int head, count;
-} ring;
-
 typedef struct {
     int fd;
     struct usb_fs_endpoint ep[N_XFER];
@@ -61,7 +54,7 @@ typedef struct {
     int n_event, n_acl;             /* reads actually opened */
     long t_topup;                   /* when the missing reads were last tried again */
     int dead, closing;              /* closing forbids every later receive START */
-    ring events, acl;
+    usb_rx rx;
 
     /* The HCI function in use and its endpoints. */
     int iface;                      /* its interface number: where commands go */
@@ -71,7 +64,6 @@ typedef struct {
     int out_done_logged;
     int ev_read_len;                /* one packet of the events endpoint */
     int n_functions;                /* how many the chip has, for the log */
-    evstream es;
     int ev_want, acl_want;          /* requested, distinct from busy/cancelling */
     long event_until;
     const char *read_reason;
@@ -92,35 +84,6 @@ typedef struct {
 } usb_ctx;
 
 static usb_ctx g_ctx;
-
-/* ---- packet rings -------------------------------------------------------- */
-
-static void ring_put(ring *r, const unsigned char *p, int n)
-{
-    if (n > HCI_PKT_MAX) n = HCI_PKT_MAX;
-    if (r->count == RING) {             /* full: the oldest goes */
-        r->head = (r->head + 1) % RING;
-        r->count--;
-    }
-    {
-        int slot = (r->head + r->count) % RING;
-        memcpy(r->pkt[slot], p, (size_t)n);
-        r->len[slot] = n;
-        r->count++;
-    }
-}
-
-static int ring_get(ring *r, unsigned char *out, int max)
-{
-    int n;
-
-    if (!r->count) return 0;
-    n = r->len[r->head] < max ? r->len[r->head] : max;
-    memcpy(out, r->pkt[r->head], (size_t)n);
-    r->head = (r->head + 1) % RING;
-    r->count--;
-    return n;
-}
 
 /* ---- transfers ----------------------------------------------------------- */
 
@@ -183,25 +146,19 @@ static void event_done(void *ctx, const uint8_t *ev, int len)
     c->events_seen++;
     if (c->n_sample < 12)
         hci_diag_capture(&c->sample[c->n_sample++], HCI_DIAG_EVENT, ev, len);
-    ring_put(&c->events, ev, len);
+    ring_put(&c->rx.events, ev, len);
 }
 
 static void split_read(usb_ctx *c, int index)
 {
     const unsigned char *p = c->buf[index];
-    int n = (int)c->lenp[index][0], off = 0;
+    int n = (int)c->lenp[index][0];
 
     if (index < N_EVENT_RD) {           /* a piece of the event stream */
-        evstream_feed(&c->es, p, n, now_ms(), event_done, c);
+        evstream_feed(&c->rx.es, p, n, now_ms(), event_done, c);
         return;
     }
-    while (off + 4 <= n) {              /* ACL: whole packets */
-        int total = 4 + (int)le16(p + off + 2);
-        if (off + total > n) break;
-        c->acl_seen++;
-        ring_put(&c->acl, p + off, total);
-        off += total;
-    }
+    c->acl_seen += usb_acl_feed(&c->rx.acl, p, n);
 }
 
 static int reap(usb_ctx *c)
@@ -333,7 +290,20 @@ static int op_set_reads(void *ctx, int events, int acl, long event_until, const 
     c->event_until = event_until;
     c->read_reason = reason;
     reap(c);                       /* nonblocking; never calls the host */
+    /* A completion between admission and STOP can open a new frame.
+     * Keep servicing it; the host rechecks the same queues after this call. */
+    if (!events && !acl && !c->dead && !c->closing && !usb_rx_can_pause(&c->rx)) {
+        c->ev_want = c->acl_want = 1;
+        c->event_until = LONG_MAX;
+        c->read_reason = "continuous";
+        keep_reads_pending(c);
+        return 0;
+    }
     ready = keep_reads_pending(c);
+    if (!events && !acl && ready) {
+        /* Do not replay a button held before cancellation after a minute. */
+        ready = usb_rx_pause(&c->rx);
+    }
     if (events && now_ms() >= event_until) ready = 0;
     return ready && !c->dead && !c->closing;
 }
@@ -436,7 +406,7 @@ static int op_pump(void *ctx, int timeout_ms)
         if (c->ev_want && c->event_until < wake_at) wake_at = c->event_until;
         reap(c);
         keep_reads_pending(c);
-        if (c->events.count || c->acl.count) return 1;
+        if (c->rx.events.count || c->rx.acl.count) return 1;
         if (now_ms() >= wake_at) return 0;
         usleep(1000);
     }
@@ -468,12 +438,12 @@ static void op_yield(void *ctx, int ms)
 
 static int op_next_event(void *ctx, unsigned char *out, int max)
 {
-    return ring_get(&((usb_ctx *)ctx)->events, out, max);
+    return ring_get(&((usb_ctx *)ctx)->rx.events, out, max);
 }
 
 static int op_next_acl(void *ctx, unsigned char *out, int max)
 {
-    return ring_get(&((usb_ctx *)ctx)->acl, out, max);
+    return ring_get(&((usb_ctx *)ctx)->rx.acl, out, max);
 }
 
 static void op_stop_reads(void *ctx)
@@ -719,7 +689,7 @@ int hci_usb_open(hci_t *out)
         default_endpoints(c);
     }
     if (c->dd_ok) log_chip(c);
-    evstream_init(&c->es);
+    evstream_init(&c->rx.es);
 
     for (i = 0; i < N_XFER; i++) {
         c->bufp[i][0] = c->buf[i];
@@ -768,7 +738,7 @@ int hci_usb_open(hci_t *out)
         op_close(c);
         return 0;
     }
-    if (!op_set_reads(c, 0, 0, 0, "allocated")) {
+    if (!op_set_reads(c, 1, 1, LONG_MAX, "continuous")) {
         op_close(c);
         return 0;
     }
@@ -778,5 +748,6 @@ int hci_usb_open(hci_t *out)
     out->ops = &k_usb_ops;
     out->ctx = c;
     out->framed_events = 0;
+    out->rx = &c->rx;
     return 1;
 }

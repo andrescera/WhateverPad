@@ -2,9 +2,11 @@
 #include "hci_diag.h"
 #include "log.h"
 #include "radio.h"
+#include "usb_rx.h"
 #include "util.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,10 +24,10 @@ static const pad_output k_player_colours[HOST_MAX_PADS] = {
 
 const char *addr_str(const unsigned char *a)
 {
-    /* Log-only formatter shared with LE. Stored addresses can originate
-     * in a partial inquiry or completion, even after dispatch returns. */
-    (void)a;
-    return "[omitted]";
+    static char text[18];
+    snprintf(text, sizeof text, "%02X:%02X:%02X:%02X:%02X:%02X",
+             a[5], a[4], a[3], a[2], a[1], a[0]);
+    return text;
 }
 
 /* mask_conn is off by default: leaving Connection Request out is not proven
@@ -36,51 +38,6 @@ tune_t g_tune = { 1, PS_PAIR_INTERVAL, PS_PAIR_WINDOW, 0, 8, 0, RADIO_EVENT_READ
 static int pairing_busy(const host_t *h, long now);
 static link_t *link_by_handle(host_t *h, unsigned handle);
 
-static radio_reads_in read_windows(const host_t *h, long now)
-{
-    radio_reads_in in = {
-        .open = !h->dead, .closing = h->closing,
-        .reply_until = h->reply_until, .output_until = h->output_until,
-        .now = now, .yield_until = h->yield_at + T_YIELD
-    };
-    long windows[] = { h->command_until, h->pair_until,
-        h->le_pk_pending ? h->local_key_until : 0,
-        h->check_out ? radio_event_deadline(RADIO_WINDOW_RSSI, h->check_at, 0) : 0,
-        h->inquiring ? h->inq_started + (long)g_tune.inq_len * 1280 + 4000 : 0,
-        h->defer_at ? h->pair_until : 0,
-        h->repage_at ? h->pair_until : 0 };
-    int i;
-
-    for (i = 0; i < h->ndb; i++)
-        if (h->db[i].reconnect_until > in.reconnect_until)
-            in.reconnect_until = h->db[i].reconnect_until;
-    for (i = 0; i < (int)(sizeof windows / sizeof windows[0]); i++)
-        if (windows[i] > in.own_until) in.own_until = windows[i];
-    for (i = 0; i < HOST_MAX_PADS; i++) {
-        const link_t *l = &h->links[i];
-        long until;
-        if (!l->used) continue;
-        in.used_links++;
-        until = l->disconnecting ? l->disconnect_until : !l->ready ?
-                (l->connected ? l->t_conn + T_SETUP_TIMEOUT :
-                 (l->le && l->le_s.retry_at ? l->le_s.retry_at : l->t_create) +
-                 (l->le ? 8000 : T_CONN_TIMEOUT)) : 0;
-        if (l->disconnect_until > until) until = l->disconnect_until;
-        if (l->security_until > until) until = l->security_until;
-        if (l->result_until > until) until = l->result_until;
-        if (l->connected && !l->ready && !l->disconnecting && until > l->t_conn + T_SETUP_TIMEOUT)
-            until = l->t_conn + T_SETUP_TIMEOUT;
-        if (until > in.own_until) in.own_until = until;
-    }
-    return in;
-}
-
-static radio_reads_out read_plan(const host_t *h, long now)
-{
-    radio_reads_in in = read_windows(h, now);
-    return radio_reads_decide(in);
-}
-
 int host_running(const host_t *h)
 {
     return !h->ev.running || h->ev.running(h->ev.ud);
@@ -89,23 +46,10 @@ int host_running(const host_t *h)
 static int apply_read_plan(host_t *h)
 {
     if (!host_running(h)) return 0;
-    radio_reads_in in = read_windows(h, now_ms());
-    radio_reads_out plan = radio_reads_decide(in);
-    long until = in.own_until;
-    const char *reason = h->dead || h->closing ? "closed" :
-                         in.now < h->pair_until ? "search" :
-                         in.now < in.reply_until ? "reply" :
-                         h->check_out && plan.events ? "RSSI" :
-                         in.now < in.reconnect_until ? "grace" :
-                         in.now < in.output_until ? "output" :
-                         plan.events ? "own window" : plan.acl ? "input only" : "empty";
-
-    if (in.reply_until > until) until = in.reply_until;
-    if (in.output_until > until) until = in.output_until;
-    if (in.reconnect_until > until) until = in.reconnect_until;
-
-    if (plan.events) h->yield_at = 0;    /* necessary own work ends an empty yield */
-    return h->hci.ops->set_reads(h->hci.ctx, (int)plan.events, (int)plan.acl, until, reason);
+    radio_reads_out plan = radio_reads_decide((radio_reads_in){
+        .open = !h->dead, .closing = h->closing, .paused = h->pause_drain || h->pause_started });
+    return h->hci.ops->set_reads(h->hci.ctx, plan.events, plan.acl, plan.events ? LONG_MAX : 0,
+                                 plan.events ? "continuous" : host_pausing(h) ? "pause" : "closed");
 }
 
 static void log_hex(const char *what, unsigned op, const unsigned char *p, int len, int visible)
@@ -137,9 +81,47 @@ int command_admitted(host_t *h, const link_t *setup, const link_t *page)
 {
     /* running() may latch Pair and still return true. Read both the latch
      * and the clock after it, not before read setup or tracing. */
-    if (!host_running(h) || (setup && setup_expired(setup, now_ms()))) return 0;
+    if (h->pause_started || !host_running(h) || (setup && setup_expired(setup, now_ms()))) return 0;
     if (!page || !page->retry_revision) return 1;
     return fresh_admission(h, page, now_ms(), 0) == FRESH_PAGE;
+}
+
+static search_action advance_search(host_t *h, search_event event)
+{
+    search_step step = search_decide(h->inquiring, event);
+    h->inquiring = step.next;
+    return step.action;
+}
+
+/* Preview the overdue transition. Only a real submission transfers
+ * ownership; a read-admission failure must leave a late Cancel usable. */
+static search_state inquiry_origin(const host_t *h, long now)
+{
+    if (h->cancel_pending && now - h->cancel_at >= 2000)
+        return search_decide(h->inquiring, SEARCH_CANCEL_LATE).next;
+    return h->inquiring;
+}
+
+/* Count replies separately from permission to search. A lost reply
+ * can veto Pause, but must not disable the next Pair. */
+void search_submitted(host_t *h, unsigned op, const unsigned char *params, int len)
+{
+    if (op == OP_INQUIRY) {
+        long now = now_ms();
+        search_state origin = inquiry_origin(h, now);
+        if (origin == UNCONFIRMED_PENDING) h->retired_statuses++;
+        h->inquiring = search_decide(origin, SEARCH_SENT).next;
+        h->inq_started = now;
+    }
+    if (op == OP_INQUIRY_CANCEL) {
+        h->cancel_pending++;
+        h->cancel_at = now_ms();
+        advance_search(h, SEARCH_CANCEL_SENT);
+    }
+    if (op == OP_LE_SET_SCAN_ENABLE && len == 2) {
+        h->scan_pending++;
+        h->scan_state = params[0] ? SCAN_ON : SCAN_DISABLING;
+    }
 }
 
 static enum submission submit_cmd(host_t *h, unsigned op, const void *p, int len, const link_t *page)
@@ -156,6 +138,8 @@ static enum submission submit_cmd(host_t *h, unsigned op, const void *p, int len
     if (len >= 6 && (op == OP_IO_CAP_REPLY || op == OP_USER_CONFIRM_REPLY ||
                      op == OP_LINK_KEY_REPLY || op == OP_LINK_KEY_NEG_REPLY || op == OP_PIN_CODE_REPLY))
         setup_link = link_by_addr(h, p);
+    if (op == OP_INQUIRY && search_decide(inquiry_origin(h, now_ms()), SEARCH_TICK).action != SEARCH_SEND)
+        return NOT_SENT;
     if (setup_link && setup_expired(setup_link, now_ms())) return NOT_SENT;
     if (result_link) {
         long until = now_ms() + (result_link->le ? 4000 : T_SETUP_TIMEOUT);
@@ -176,6 +160,7 @@ static enum submission submit_cmd(host_t *h, unsigned op, const void *p, int len
         log_hex("trace cmd", op, p, len, h->hci.framed_events ? hci_diag_params(op, len) : 0);
     int admitted = command_admitted(h, setup_link, page);
     ok = admitted && h->hci.ops->cmd(h->hci.ctx, op, p, len);
+    if (admitted) search_submitted(h, op, p, len);
     if (!ok) {
         h->command_until = previous;
         if (result_link) result_link->result_until = previous_result;
@@ -322,8 +307,8 @@ const db_rec *classic_key(host_t *h, const link_t *l)
 }
 
 /* Only the SDP resource-refusal path calls this, after requesting teardown.
- * Keep the address reserved until a new Pair, even on failure: a repeated
- * inquiry result must not silently turn this into another pairing exchange. */
+ * Reserve the address while a confirmed, key-preserving retry is pending.
+ * A lost terminal or failed page must not block later discovery. */
 void fresh_disconnect(host_t *h, link_t *l, long requested)
 {
     const db_rec *key = classic_key(h, l);
@@ -484,7 +469,7 @@ int l2_send(host_t *h, link_t *l, unsigned cid, const unsigned char *d, int len)
     acl_pool *pool = pool_of(h, l);
     unsigned mtu = l->le && h->le_separate ? h->le_mtu : h->acl_mtu;
 
-    if (!l->connected || l->disconnecting || h->dead || h->closing) return 0;
+    if (!l->connected || l->disconnecting || h->dead || h->closing || h->pause_started) return 0;
     if (8 + len > (int)sizeof pkt || (mtu && 4 + len > (int)mtu)) {
         log_line("l2cap: %d-byte frame too large", len);
         return 0;
@@ -1294,7 +1279,7 @@ void on_acl(host_t *h, const unsigned char *pkt, int len)
     if (!l || l->disconnecting || 4 + dlen > len) return;
     if (pb == 1) {                      /* continuation */
         if (!l->rx_need || l->rx_len + dlen > (int)sizeof l->rx) {
-            l->rx_need = 0;
+            l->rx_len = l->rx_need = 0;
             return;
         }
         memcpy(l->rx + l->rx_len, pkt + 4, (size_t)dlen);
@@ -1309,7 +1294,7 @@ void on_acl(host_t *h, const unsigned char *pkt, int len)
     l->check_unanswered = l->check_failures = 0;
     if (l->rx_need && l->rx_len >= l->rx_need) {
         int need = l->rx_need;
-        l->rx_need = 0;
+        l->rx_len = l->rx_need = 0;
         if (!setup_expired(l, l->last_acl))
             on_frame(h, l, le16(l->rx + 2), l->rx + 4, need - 4);
     }
@@ -1332,7 +1317,13 @@ static int send_io_cap_reply(host_t *h, const unsigned char *addr)
 
 static int owns_inquiry(const host_t *h)
 {
-    return h->inquiring == INQUIRY_PENDING || h->inquiring == INQUIRY_ACTIVE;
+    return search_decide(h->inquiring, SEARCH_EXPIRE).action == SEARCH_CANCEL;
+}
+
+static void end_inquiry(host_t *h)
+{
+    if (advance_search(h, SEARCH_EXPIRE) == SEARCH_CANCEL)
+        send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
 }
 
 static link_t *prepare_call(host_t *h, const unsigned char *rec, unsigned long reuse)
@@ -1341,7 +1332,8 @@ static link_t *prepare_call(host_t *h, const unsigned char *rec, unsigned long r
 
     if (h->discovery_blocked || is_banned(h, rec) || link_by_addr(h, rec) ||
         (h->collision_blocked && memcmp(h->collision_addr, rec, 6) == 0)) return NULL;
-    if (!reuse && h->fresh.link && !memcmp(h->fresh.call, rec, 6)) return NULL;
+    if (!reuse && h->fresh.link && !memcmp(h->fresh.call, rec, 6) &&
+        (h->fresh.due || now_ms() >= h->pair_until)) return NULL;
     l = link_new(h, rec);
     if (!l) {
         log_line("pairing: no free slot");
@@ -1410,8 +1402,7 @@ static void pair_with(host_t *h, link_t *l)
     unsigned char p[13];
     const unsigned char *rec = h->last_call;
     if (!l) return;
-    if (owns_inquiry(h)) send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
-    h->inquiring = 0;
+    end_inquiry(h);
 
     memcpy(p, rec, 6);
     put16(p + 6, 0xCC18);               /* DM1..DH5 */
@@ -1422,7 +1413,8 @@ static void pair_with(host_t *h, link_t *l)
     if ((l->retry_revision && (now_ms() >= h->fresh.expires ||
          (h->ev.pair_request && *h->ev.pair_request))) ||
         submit_cmd(h, OP_CREATE_CONNECTION, p, 13, l) != SUBMITTED) {
-        log_line("pad %s: connection attempt not sent", addr_str(l->addr));
+        /* No submitted call: the candidate may be an orphan event tail. */
+        log_line("pairing: connection attempt not sent");
         link_free(h, l);
         return;
     }
@@ -1648,6 +1640,38 @@ static void report_existing_link(host_t *h)
     log_line("connection already exists: preserving unknown/system links; stop pairing and reconnect the target pad");
 }
 
+/* A shared USB read can start mid-packet. Never dump a candidate payload,
+ * even when its length matches. Only decode fixed diagnostic fields. */
+static void event_summary(const char *label, const unsigned char *ev, int len)
+{
+    unsigned type = ev[0];
+    if (ev[1] + 2 == len) {
+        if ((type == 0x0f && len == 6) || (type == 0x0e && len >= 6)) {
+            unsigned op = le16(ev + (type == 0x0f ? 4 : 3));
+            if (op >= 0x0400 && op < 0x2400) {
+                log_line("%s: event=0x%02x len=%d opcode=0x%04x status=0x%02x",
+                         label, type, len, op, ev[type == 0x0f ? 2 : 5]);
+                return;
+            }
+        } else if (type == 5 && len == 6) {
+            log_line("%s: event=0x05 len=6 status=0x%02x handle=0x%04x reason=0x%02x",
+                     label, ev[2], le16(ev + 3), ev[5]);
+            return;
+        } else if ((type == 3 && len == 13) || (type == 8 && len == 6) ||
+                   ((type == 6 || type == 0x30) && len == 5)) {
+            log_line("%s: event=0x%02x len=%d status=0x%02x handle=0x%04x",
+                     label, type, len, ev[2], le16(ev + 3));
+            return;
+        } else if (type == 0x3e && len >= 4 &&
+                   (ev[2] == 1 || ev[2] == 10 || ev[2] == 8 || ev[2] == 9)) {
+            log_line("%s: event=0x3e len=%d subevent=0x%02x status=0x%02x",
+                     label, len, ev[2], ev[3]);
+            return;
+        }
+    }
+    log_line("%s: event=0x%02x len=%d", label, type, len);
+}
+
 /* Diagnostics only: while a pad is linking (connected or being paged, not yet
  * ready), the events that matter for connecting and pairing are written to the
  * log, a limited number of them per run, to see where a pairing stalls. */
@@ -1667,6 +1691,10 @@ static void trace_linking(host_t *h, const unsigned char *ev, int len)
         if (h->links[i].used && !h->links[i].ready) linking = 1;   /* pairing or reconnecting */
     if (!linking) return;
     budget--;
+    if (!h->hci.framed_events) {
+        if (!g_tune.trace) event_summary("link event", ev, len);
+        return;
+    }
     int visible = h->hci.framed_events ? hci_diag_event(ev, len) : 0;
     for (k = 0; k < visible && k < 12; k++)
         snprintf(hex + 3 * k, 4, "%02x ", ev[k]);
@@ -1708,6 +1736,29 @@ static int accepts_security(const link_t *l)
     return l && !l->disconnecting && !setup_expired(l, now_ms());
 }
 
+static void inquiry_answer(host_t *h, unsigned op, unsigned status)
+{
+    if (!inquiry_status_owned(h->inquiring != INQUIRY_IDLE || h->retired_statuses, op)) return;
+    if (h->retired_statuses) {
+        h->retired_statuses--;
+        advance_search(h, SEARCH_STALE);
+        return;
+    }
+    search_event event = !status ? SEARCH_ACCEPT : status == 0x0C ? SEARCH_BUSY : SEARCH_REFUSE;
+    if (advance_search(h, event) == SEARCH_IGNORE) return;
+    log_line("inquiry: controller answered (status=0x%02x)", status);
+    if (h->inquiring == INQUIRY_BUSY || h->inquiring == RECHECK_BUSY)
+        h->inq_started = now_ms();
+}
+
+static void cancel_answer(host_t *h, unsigned status)
+{
+    if (!h->cancel_pending || --h->cancel_pending) return;
+    if (!status && (h->inquiring == CANCEL_PENDING || h->inquiring == CANCEL_RECHECK))
+        h->retired_statuses++;
+    advance_search(h, status ? SEARCH_CANCEL_FAIL : SEARCH_CANCEL_OK);
+}
+
 void on_event(host_t *h, const unsigned char *ev, int len)
 {
     unsigned char p[32];
@@ -1715,8 +1766,10 @@ void on_event(host_t *h, const unsigned char *ev, int len)
     int i;
 
     if (len < 2) return;
-    if (g_tune.trace && ev[0] != 0x13)
-        log_hex("trace ev", 0, ev, len, h->hci.framed_events ? hci_diag_event(ev, len) : 0);
+    if (g_tune.trace && ev[0] != 0x13) {
+        if (h->hci.framed_events) log_hex("trace ev", 0, ev, len, hci_diag_event(ev, len));
+        else event_summary("trace ev", ev, len);
+    }
     if ((ev[0] == 0x02 || ev[0] == 0x22 || ev[0] == 0x2f) && !inquiry_valid(ev, len)) {
         h->bad_inquiry++;
         if (h->bad_inquiry <= 5 || (h->bad_inquiry & (h->bad_inquiry - 1)) == 0)
@@ -1726,16 +1779,16 @@ void on_event(host_t *h, const unsigned char *ev, int len)
     trace_linking(h, ev, len);
     switch (ev[0]) {
     case 0x01:  /* Inquiry Complete */
-        if (!h->inquiring || len != 3 || ev[1] != 1) break;
+        if (len != 3 || ev[1] != 1) break;
+        if (advance_search(h, SEARCH_COMPLETE) == SEARCH_IGNORE) break;
         log_line("inquiry: finished");
         /* Something is always in range (at home, a TV at least): a whole
          * round with nothing heard means the radio is busy elsewhere. The
          * page scan is looked at again at once instead of in a few seconds. */
-        if (h->inquiring && ev[2] == 0 && h->round_heard == 0 && now_ms() < h->pair_until) {
+        if (ev[2] == 0 && h->round_heard == 0 && now_ms() < h->pair_until) {
             log_line("inquiry: nothing at all heard in a whole round: radio busy, or nothing in range (page scan checked again)");
             h->ps_check_at = 0;
         }
-        h->inquiring = 0;
         break;
 
     case 0x02:  /* Inquiry Result: addr, scan mode, 2 reserved, class, clock */
@@ -1779,13 +1832,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
                 if (memcmp(last, ev + 2, 6) != 0 || now_ms() - last_at > 30000) {
                     memcpy(last, ev + 2, 6);
                     last_at = now_ms();
-                    log_line("incoming connection: not ours, left to the system");
-                }
-                /* A pause cannot return this event. Admit it only when no
-                 * own link, search, saved-pad grace or result needs reads. */
-                if (h->hci.ops->yield && read_plan(h, now_ms()).may_yield) {
-                    h->yield_at = now_ms();
-                    h->hci.ops->yield(h->hci.ctx, T_YIELD);
+                    log_line("incoming connection %s: not ours, left to the system", addr_str(ev + 2));
                 }
                 break;
             }
@@ -1824,7 +1871,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
     case 0x03:  /* Connection Complete: status, handle, addr, type, enc */
         if (len < 13 || !(l = link_by_addr(h, ev + 5)) || l->connected) break;
         if (ev[2] != 0) {
-            log_line("pad %s: connection failed", addr_str(l->addr));
+            log_line("pad %s: connection failed (status=0x%02x)", addr_str(l->addr), ev[2]);
             /* A pad found in this search that did not answer the page is not
              * given up on: it is called again, up to REPAGE_TRIES more times,
              * and the search is held open meanwhile. Found late and called
@@ -1861,7 +1908,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
             retire_local(h, l);
             break;
         }
-        log_line("pad %s: disconnected", addr_str(l->addr));
+        log_line("pad %s: disconnected (reason=0x%02x)", addr_str(l->addr), ev[5]);
         finish_link(h, l, DROP_CONFIRMED, observed);
         break;
     }
@@ -1875,7 +1922,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
             l->t_auth_ok = now_ms();
             break;
         }
-        log_line("pad %s: authentication failed", addr_str(l->addr));
+        log_line("pad %s: authentication failed (status=0x%02x)", addr_str(l->addr), ev[2]);
         if (l->pin_zero) {
             /* "0000" refused: its next try gets our address, as Wii pads want. */
             memcpy(h->pin_addr, l->addr, 6);
@@ -1910,6 +1957,16 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x0E:  /* Command Complete: credits, opcode, return parameters */
+        if (len == 6 && ev[1] == 4) {
+            unsigned op = le16(ev + 3);
+            if (op == OP_INQUIRY_CANCEL) cancel_answer(h, ev[5]);
+            if (ev[5]) inquiry_answer(h, op, ev[5]);
+            if (op == OP_LE_SET_SCAN_ENABLE && h->scan_pending) {
+                h->scan_pending--;
+                if (!h->scan_pending && !ev[5] && h->scan_state == SCAN_DISABLING)
+                    h->scan_state = SCAN_OFF;
+            }
+        }
         if (len >= 5 && le16(ev + 3) == OP_INQUIRY &&
             h->inquiring != INQUIRY_PENDING) break;
         if (len >= 5 && le16(ev + 3) == 0x1405) {
@@ -1938,16 +1995,10 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         if (len == 6 && ev[1] == 4 && ev[2] && le16(ev + 4) == OP_DISCONNECT &&
             !h->fresh.confirmed) h->fresh.due = 0;
         if (len >= 6 && le16(ev + 4) == 0x2025 && ev[2] != 0) h->le_pk_pending = 0;
-        if (len == 6 && ev[1] == 4 &&
-            inquiry_status_owned(h->inquiring == INQUIRY_PENDING, le16(ev + 4))) {
-            log_line("inquiry: controller answered");
-            if (ev[2] == 0x0C) {
-                /* Keep the existing wait, but a refused search is not ours to cancel. */
-                h->inquiring = INQUIRY_BUSY;
-                h->inq_started = now_ms();
-            } else {
-                h->inquiring = ev[2] ? INQUIRY_IDLE : INQUIRY_ACTIVE;
-            }
+        if (len == 6 && ev[1] == 4) {
+            unsigned op = le16(ev + 4);
+            if (op == OP_INQUIRY_CANCEL && ev[2]) cancel_answer(h, ev[2]);
+            inquiry_answer(h, op, ev[2]);
         }
         if (len >= 6 && le16(ev + 4) == 0x200D) {     /* LE: its own handling */
             le_on_create_status(h, ev[2]);
@@ -1985,7 +2036,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
                         memcpy(h->collision_addr, l->addr, 6);
                         h->collision_blocked = 1;
                     }
-                    log_line("pad %s: connection refused", addr_str(l->addr));
+                    log_line("pad %s: connection refused (status=0x%02x)", addr_str(l->addr), ev[2]);
                     link_free(h, l);
                 }
             }
@@ -2081,6 +2132,9 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     re_pair:
+        /* The saved key was explicitly refused. Make Pair available now. */
+        h->pair_until = now_ms();
+        h->defer_at = 0;
         link_disconnect(h, l, "fresh link needs new pairing; press Pair again");
         break;
 
@@ -2259,8 +2313,6 @@ static void start_inquiry(host_t *h)
 
     if (send_cmd(h, OP_INQUIRY, inq, 5)) {
         h->round_heard = 0;
-        h->inquiring = INQUIRY_PENDING;
-        h->inq_started = now_ms();
         log_line("inquiry: started");
     } else {
         static int fails;
@@ -2392,7 +2444,7 @@ static int radio_wanted(const host_t *h, long now)
  * command now would get no reply. */
 static int yielding(const host_t *h, long now)
 {
-    return h->yield_at && now - h->yield_at < T_YIELD && !read_plan(h, now).events;
+    return h->pause_started || (h->yield_at && now - h->yield_at < T_YIELD);
 }
 
 void check_link(host_t *h, link_t *l, long now)
@@ -2410,12 +2462,124 @@ void check_link(host_t *h, link_t *l, long now)
     if (state.failures >= RADIO_LINK_CHECK_TRIES) retire_local(h, l);
 }
 
+static int has_pad(const host_t *h)
+{
+    for (int i = 0; i < HOST_MAX_PADS; i++)
+        if (host_connected(h, i)) return 1;
+    return 0;
+}
+
+int host_pausing(const host_t *h)
+{
+    return h && (h->inquiring == SEARCH_DRAIN || h->inquiring == SEARCH_PAUSED);
+}
+
+pause_status host_pause_status(const host_t *h, long now)
+{
+    if (!h || h->opening || h->closing || h->dead || !has_pad(h)) return PAUSE_NO_PAD;
+    if ((h->ev.pair_request && *h->ev.pair_request) || h->pair_pending_s ||
+        pairing_busy(h, now) || h->fresh.due ||
+        (!host_pausing(h) && search_decide(h->inquiring, SEARCH_PAUSE).action == SEARCH_DENY) ||
+        h->cancel_pending || h->le_scanning || h->scan_state != SCAN_OFF || h->scan_pending)
+        return PAUSE_SEARCH;
+    if (h->reply_waits || (h->hci.rx && !usb_rx_can_pause(h->hci.rx))) return PAUSE_RECEIVING;
+    for (int i = 0; i < HOST_MAX_PADS; i++)
+        if (h->links[i].used && (h->links[i].rx_need || h->links[i].rx_len))
+            return PAUSE_RECEIVING;
+    return PAUSE_AVAILABLE;
+}
+
+int host_request_pause(host_t *h)
+{
+    /* The web server also runs inside synchronous waits. Only latch here. */
+    if (host_pausing(h) || host_pause_status(h, now_ms()) != PAUSE_AVAILABLE) return 0;
+    return advance_search(h, SEARCH_PAUSE) == SEARCH_CHANGE;
+}
+
+/* Move absolute host clocks together. Zero means unset, -1 means exhausted. */
+static void shift_timers(long delta, long **timers, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        if (*timers[i] > 0) *timers[i] += delta;
+}
+
+void pause_transition(host_t *h, pause_action action, long now)
+{
+    if (action == PAUSE_BEGIN) {
+        if (advance_search(h, SEARCH_QUIET) != SEARCH_CHANGE) return;
+        h->pause_started = now;
+        h->pause_until = now + 60000;
+        for (int i = 0; i < HOST_MAX_PADS; i++) {
+            link_t *l = &h->links[i];
+            if (!l->used) continue;
+            /* A resumed ACL continuation must not complete an old L2CAP frame. */
+            l->rx_len = l->rx_need = 0;
+            pad_state_reset(&l->st);
+            if (l->announced && h->ev.on_state) h->ev.on_state(h->ev.ud, i, &l->st);
+        }
+        return;
+    }
+    if (action != PAUSE_END || advance_search(h, SEARCH_RESUME) != SEARCH_CHANGE) return;
+    long delta = now - h->pause_started;
+    long *host[] = { &h->pair_until, &h->search_started, &h->inq_started, &h->defer_at,
+        &h->repage_at, &h->fresh.due, &h->fresh.expires, &h->check_at, &h->t_scan,
+        &h->le_rest_until, &h->ps_check_at, &h->ps_restore_at, &h->local_key_until,
+        &h->purge_at, &h->pair_wait_until };
+    shift_timers(delta, host, sizeof host / sizeof *host);
+    for (int i = 0; i < h->ndb; i++)
+        if (h->db[i].reconnect_until) h->db[i].reconnect_until += delta;
+    for (int i = 0; i < HOST_MAX_PADS; i++) {
+        link_t *l = &h->links[i];
+        if (!l->used) continue;
+        long *link[] = { &l->t_create, &l->t_conn, &l->last_acl, &l->last_check,
+            &l->security_until, &l->result_until, &l->disconnect_until, &l->auth_retry_at,
+            &l->t_ssp, &l->t_auth_ok, &l->t_secure, &l->t_sdp, &l->t_out, &l->t_init,
+            &l->le_s.retry_at, &l->le_s.t_smp, &l->le_s.t_enc, &l->le_s.t_req,
+            &l->sdp.t_state, &l->sdp.t_cfg, &l->sdp.retry_at, &l->ctrl.t_state,
+            &l->ctrl.t_cfg, &l->ctrl.retry_at, &l->intr.t_state, &l->intr.t_cfg, &l->intr.retry_at };
+        shift_timers(delta, link, sizeof link / sizeof *link);
+    }
+    h->pause_started = h->pause_until = 0;
+    log_line("DualSense pause: ended");
+}
+
 void host_poll(host_t *h, int timeout_ms)
 {
     long now;
     int i, linking = 0;
 
     if (!h) return;                     /* no Bluetooth: nothing to do */
+    if (host_pausing(h)) {
+        if (!host_running(h)) return;
+        now = now_ms();
+        pause_action action = radio_pause_decide(1, host_pause_status(h, now) == PAUSE_AVAILABLE,
+                                                 h->pause_started, h->pause_until, now);
+        if (action == PAUSE_BEGIN) {
+            /* STOP may reap another fragment. Never start the pause or
+             * neutralize the pad until both endpoints are safely idle. */
+            if (!h->pause_drain) h->pause_drain = now;
+            int ready = apply_read_plan(h);
+            if (!host_running(h)) return;
+            now = now_ms();
+            if (host_pause_status(h, now) != PAUSE_AVAILABLE) action = PAUSE_IDLE;
+            else if (!ready && now - h->pause_drain >= 2000) {
+                log_line("DualSense pause: USB cancellation not confirmed");
+                h->dead = 1;
+                action = PAUSE_IDLE;
+            } else if (!ready) {
+                action = PAUSE_WAIT;
+            } else {
+                log_line("DualSense pause: started (60 s)");
+            }
+        }
+        if (action != PAUSE_WAIT) h->pause_drain = 0;
+        if (action == PAUSE_IDLE) advance_search(h, SEARCH_VETO);
+        pause_transition(h, action, now);
+        if (host_pausing(h)) {
+            if (timeout_ms > 0) usleep(1000 * timeout_ms);
+            return;
+        }
+    }
 
     if (!pump(h, timeout_ms)) {
         h->fresh.due = 0;
@@ -2471,10 +2635,8 @@ void host_poll(host_t *h, int timeout_ms)
     /* The end-of-inquiry event can be lost on the way (another reader of the
      * chip's events takes a piece of it): an inquiry lasts about 10 s, so one
      * that has gone on for 14 s is over, and the search must carry on. */
-    if (h->inquiring && now - h->inq_started > (long)g_tune.inq_len * 1280 + 4000) {
-        if (owns_inquiry(h)) send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
-        h->inquiring = 0;
-    }
+    if (now - h->inq_started > (long)g_tune.inq_len * 1280 + 4000)
+        end_inquiry(h);
     if (h->defer_at && now >= h->pair_until) {
         log_line("inquiry: pending candidate expired with the search window");
         h->defer_at = 0;
@@ -2505,10 +2667,11 @@ void host_poll(host_t *h, int timeout_ms)
         log_line("pairing: the pause for the system is over");
         host_pair(h, s);
     }
-    if (now < h->pair_until && !h->inquiring && !linking && !h->repage_at && !h->fresh.due) start_inquiry(h);
-    if (now >= h->pair_until && h->inquiring) {
-        if (owns_inquiry(h)) send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
-        h->inquiring = 0;
+    if (now >= h->pair_until) {
+        end_inquiry(h);
+    } else if (!linking && !h->repage_at && !h->fresh.due) {
+        if (search_decide(inquiry_origin(h, now), SEARCH_TICK).action == SEARCH_SEND)
+            start_inquiry(h);
     }
     apply_read_plan(h);
 }
@@ -2517,7 +2680,7 @@ int host_pair(host_t *h, int seconds)
 {
     long now = now_ms();
 
-    if (!host_running(h)) return 0;
+    if (!host_running(h) || advance_search(h, SEARCH_PAIR) != SEARCH_ARM) return 0;
     /* A fresh request or cancellation must not inherit an old candidate. */
     h->search++;
     h->fresh = (fresh_retry){0};
@@ -2589,6 +2752,11 @@ int host_pause_left(const host_t *h)
 {
     long left;
 
+    if (h->pause_until) {
+        left = h->pause_until - now_ms();
+        return left > 0 ? (int)((left + 999) / 1000) : 0;
+    }
+    if (host_pausing(h)) return 0;
     if (!yielding(h, now_ms())) return 0;
     left = T_YIELD - (now_ms() - h->yield_at);
     return left > 0 ? (int)((left + 999) / 1000) : 0;
@@ -2596,7 +2764,7 @@ int host_pause_left(const host_t *h)
 
 int host_pairing_left(const host_t *h)
 {
-    long left = h->pair_until - now_ms();
+    long left = h->pair_until - (h->pause_started ? h->pause_started : now_ms());
     return left > 0 ? (int)((left + 999) / 1000) : 0;
 }
 
@@ -2699,6 +2867,7 @@ int hci_sync(host_t *h, unsigned op, const void *p, int plen)
         if (!host_running(h)) goto done;
         if (h->cc_op == op) {
             ok = h->cc_len > 5 && h->cc[5] == 0;
+            if (!ok && h->cc_len > 5) log_line("command %#06x: status=0x%02x", op, h->cc[5]);
             goto done;
         }
     }
@@ -2819,7 +2988,7 @@ int host_goodbye(const host_t *h, radio_cmd *cmds)
     radio_goodbye_in in = { 0 };
     int i;
 
-    in.dead = h->dead;
+    in.dead = h->dead || h->pause_started;
     for (i = 0; i < HOST_MAX_PADS; i++) {
         if (h->links[i].used && h->links[i].connected && !h->links[i].disconnecting)
             in.handles[in.nhandles++] = h->links[i].handle;
@@ -2843,8 +3012,10 @@ void host_close(host_t *h)
     if (!h) return;
     deadline = now_ms() + 1000;
     h->closing = 1;
+    if (h->pause_until) log_line("DualSense pause: ended (Stop)");
     if (h->hci.ops->stop_reads) h->hci.ops->stop_reads(h->hci.ctx);
     n = host_goodbye(h, cmds);
+    advance_search(h, SEARCH_STOP);
     for (i = 0; i < n && now_ms() < deadline; i++) {
         int ok;
 
