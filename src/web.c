@@ -33,6 +33,7 @@ typedef struct {
 struct web {
     web_cfg cfg;
     int fd;
+    int pause_reply; /* fd + 1 while the outer host poll confirms quiescence */
     client c[WEB_CLIENTS];
 };
 
@@ -188,10 +189,13 @@ static void api_state(web_t *w, int fd)
 
         json_text(reason, sizeof reason, w->cfg.bt_reason);
         json_text(combo, sizeof combo, w->cfg.combo_text);
-        PUT("{\"version\":\"%s\",\"lang\":\"%s\",\"running\":%s,\"saved\":%d,\"pairing\":%d,\"pairwait\":%d,\"pause\":%d,\"chip\":\"%s\",\"bluetooth\":\"%s\","
+        pause_status gate = host_pause_status(h, now_ms());
+        const char *block = host_pausing(h) ? "pending" : gate == PAUSE_SEARCH ? "search" :
+                            gate == PAUSE_RECEIVING ? "receiving" : gate == PAUSE_NO_PAD ? "no_pad" : "";
+        PUT("{\"version\":\"%s\",\"lang\":\"%s\",\"running\":%s,\"saved\":%d,\"pairing\":%d,\"pairwait\":%d,\"pause\":%d,\"pauseBlock\":\"%s\",\"chip\":\"%s\",\"bluetooth\":\"%s\","
             "\"reason\":\"%s\",\"combo\":\"%s\",\"physical\":{\"readable\":%s,\"error\":\"%08x\",\"buttons\":[",
             w->cfg.version, w->cfg.lang ? w->cfg.lang : "es", h ? "true" : "false", *w->cfg.saved_pads, h ? host_pairing_left(h) : 0,
-            h ? host_pair_wait_left(h) : 0, h ? host_pause_left(h) : 0, w->cfg.chip ? w->cfg.chip : "",
+            h ? host_pair_wait_left(h) : 0, h ? host_pause_left(h) : 0, block, w->cfg.chip ? w->cfg.chip : "",
             bt[st >= 0 && st <= 3 ? st : 0], reason, combo, readable ? "true" : "false",
             (unsigned)perr);
         for (b = 0; readable && b < sizeof names / sizeof names[0]; b++)
@@ -312,6 +316,13 @@ static void api_hci(host_t *h, int fd, const char *args)
     respond(fd, 200, "application/json", out, (size_t)n);
 }
 
+static void refuse_pause(int fd, pause_status gate)
+{
+    respond_text(fd, 400, gate == PAUSE_SEARCH ? "{\"error\":\"available when the search ends\"}" :
+                          gate == PAUSE_NO_PAD ? "{\"error\":\"no connected pad\"}" :
+                          "{\"error\":\"Bluetooth transfer in progress; try again\"}");
+}
+
 static void handle(web_t *w, int fd, char *req)
 {
     char method[8], path[256], hostname[64], custom[8];
@@ -345,8 +356,8 @@ static void handle(web_t *w, int fd, char *req)
     if (strcmp(method, "POST") == 0 && host_pausing(h) && strcmp(path, "/api/stop") != 0) {
         respond_text(fd, 400, "{\"error\":\"pause in progress\"}");
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/pause") == 0) {
-        if (!host_request_pause(h)) respond_text(fd, 400, "{\"error\":\"no connected pad\"}");
-        else respond_text(fd, 200, "{\"ok\":true}");
+        if (w->pause_reply || !host_request_pause(h)) refuse_pause(fd, host_pause_status(h, now_ms()));
+        else w->pause_reply = fd + 1;
     } else if (strcmp(method, "GET") == 0 && strncmp(path, "/api/live", 9) == 0) {
         api_live(fd, path);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tune") == 0) {
@@ -469,6 +480,18 @@ static void web_poll_once(web_t *w, long now)
 {
     int i;
 
+    /* Keep serving Stop while USB cancellation is in progress. A late
+     * fragment vetoes the request; never report success just for queuing it. */
+    if (w->pause_reply) {
+        host_t *h = *w->cfg.host;
+        int fd = w->pause_reply - 1;
+        if (!host_pausing(h) || host_pause_left(h)) {
+            if (host_pausing(h)) respond_text(fd, 200, "{\"ok\":true}");
+            else refuse_pause(fd, host_pause_status(h, now));
+            close(fd);
+            w->pause_reply = 0;
+        }
+    }
     for (;;) {                          /* new connections */
         struct sockaddr_in peer;
         socklen_t plen = sizeof peer;
@@ -507,6 +530,10 @@ static void web_poll_once(web_t *w, long now)
 
         if (strstr(c->buf, "\r\n\r\n")) {
             handle(w, c->fd, c->buf);
+            if (w->pause_reply == c->fd + 1) {
+                c->fd = -1;
+                continue;
+            }
         } else if (k == 0 || (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
             /* the client went away */
         } else if (c->len >= REQ_MAX) {
@@ -543,6 +570,7 @@ void web_stop(web_t *w)
     int i;
 
     if (!w) return;
+    if (w->pause_reply) close(w->pause_reply - 1);
     for (i = 0; i < WEB_CLIENTS; i++) if (w->c[i].fd >= 0) close(w->c[i].fd);
     close(w->fd);
     free(w);

@@ -14,6 +14,7 @@
 /* HCI opcodes: OGF << 10 | OCF. */
 #define OP_INQUIRY              0x0401
 #define OP_INQUIRY_CANCEL       0x0402
+#define OP_LE_SET_SCAN_ENABLE   0x200C
 #define OP_CREATE_CONNECTION    0x0405
 #define OP_DISCONNECT           0x0406
 #define OP_ACCEPT_CONNECTION    0x0409
@@ -302,8 +303,10 @@ struct host {
     link_t *dhkey_owner;            /* the link a DHKey is being made for */
 
     long pair_until;
+    unsigned cancel_pending, scan_pending;
+    int inquiry_live, cancel_latest, scan_live, scan_enable;
     int pause_requested;
-    long pause_started, pause_until;
+    long pause_drain, pause_started, pause_until;
     long purge_at;                  /* when stale links were last cleared */
     long yield_at;                  /* when events were last left to the system */
     enum { INQUIRY_IDLE, INQUIRY_PENDING, INQUIRY_ACTIVE, INQUIRY_BUSY } inquiring;
@@ -360,6 +363,7 @@ extern tune_t g_tune;
 const char *addr_str(const unsigned char *a);
 int  send_cmd(host_t *h, unsigned op, const void *p, int len);
 int  host_running(const host_t *h);
+void search_submitted(host_t *h, unsigned op, const unsigned char *params, int len);
 void pause_transition(host_t *h, pause_action action, long now);
 int command_admitted(host_t *h, const link_t *setup, const link_t *page);
 int dialog_reply(const host_t *h, unsigned op, unsigned char *reply);

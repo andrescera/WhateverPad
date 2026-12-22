@@ -197,8 +197,9 @@ pre { margin: 12px 0 0; max-height: 360px; overflow: auto; font-size: 12px; colo
           <div id="prog" class="prog" hidden><b id="progbar"></b></div>
           <div class="row" style="margin-top:6px">
             <button id="pair" class="solid" data-t="pairbtn"></button>
-            <button id="pause" hidden></button>
+            <button id="pause" aria-describedby="pauseReason" hidden></button>
           </div>
+          <div id="pauseReason" class="hint" role="status" hidden></div>
           <div id="dsrule" class="hint" style="margin-top:14px" data-t="dsrule"></div>
           <div id="pairintro" class="hint" style="margin-top:14px" data-t="pairintro" data-html="1"></div>
         </div>
@@ -1088,6 +1089,7 @@ $("dlgcancel").onclick = async () => {        /* the combination there was, or n
  * pause for the DualSense (blue), Bluetooth down (red). Bars instead of
  * seconds: the longest value seen is the full bar. */
 let barMax = { search: 0, pause: 0 };
+let pauseRetryUntil = 0;
 function radar(s) {
   const pause = Math.max(s.pairwait || 0, s.pause || 0);
   const mode = s.bluetooth === "failed" ? "fail" : pause > 0 ? "pause" : s.pairing > 0 ? "search" : "idle";
@@ -1101,6 +1103,13 @@ function radar(s) {
   if (paused) st.textContent += " · " + left + " s";
   $("pause").textContent = lang === "es" ? "Pausar para el DualSense (60 s)" : "Pause for DualSense (60 s)";
   $("pause").hidden = s.bluetooth !== "ok" || !s.pads.length || paused;
+  const searching = s.pauseBlock === "search" || s.pairing > 0;
+  const waiting = searching || !!s.pauseBlock || Date.now() < pauseRetryUntil;
+  $("pause").disabled = waiting || paused;
+  $("pauseReason").hidden = $("pause").hidden || !waiting;
+  $("pauseReason").textContent = searching
+    ? (lang === "es" ? "Disponible cuando termine la búsqueda." : "Available when the search ends.")
+    : (lang === "es" ? "Bluetooth ocupado. Vuelve a intentarlo." : "Bluetooth is busy. Try again.");
   $("dsrule").hidden = paused;
   $("pairintro").hidden = paused;
   $("pairinfo").textContent = paused
@@ -1152,7 +1161,12 @@ async function refresh() {
 
 $("retry").onclick = async () => { try { await api("POST", "/api/retry"); } catch (e) {} refresh(); };
 $("pair").onclick = async () => { try { await api("POST", "/api/pair"); } catch (e) {} refresh(); };
-$("pause").onclick = async () => { try { await api("POST", "/api/pause"); } catch (e) {} refresh(); };
+$("pause").onclick = async () => {
+  $("pause").disabled = true;
+  try { await api("POST", "/api/pause"); }
+  catch (e) { pauseRetryUntil = Date.now() + 2000; }
+  refresh();
+};
 $("exit").onclick = () => {
   /* Only leaves the page: WhateverPad PS5 keeps running. Browsers refuse to close a page they did
      not open from a script, so fall back to going back, then say how to leave. */

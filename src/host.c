@@ -2,6 +2,7 @@
 #include "hci_diag.h"
 #include "log.h"
 #include "radio.h"
+#include "usb_rx.h"
 #include "util.h"
 
 #include <errno.h>
@@ -46,9 +47,9 @@ static int apply_read_plan(host_t *h)
 {
     if (!host_running(h)) return 0;
     radio_reads_out plan = radio_reads_decide((radio_reads_in){
-        .open = !h->dead, .closing = h->closing, .paused = h->pause_started != 0 });
+        .open = !h->dead, .closing = h->closing, .paused = h->pause_drain || h->pause_started });
     return h->hci.ops->set_reads(h->hci.ctx, plan.events, plan.acl, plan.events ? LONG_MAX : 0,
-                                 plan.events ? "continuous" : h->pause_started ? "pause" : "closed");
+                                 plan.events ? "continuous" : h->pause_requested ? "pause" : "closed");
 }
 
 static void log_hex(const char *what, unsigned op, const unsigned char *p, int len, int visible)
@@ -85,6 +86,25 @@ int command_admitted(host_t *h, const link_t *setup, const link_t *page)
     return fresh_admission(h, page, now_ms(), 0) == FRESH_PAGE;
 }
 
+/* The pairing loop clears its intent on submission, not confirmation.
+ * Keep the pause interlock separate from that scheduling state. */
+void search_submitted(host_t *h, unsigned op, const unsigned char *params, int len)
+{
+    if (op == OP_INQUIRY) {
+        h->inquiry_live = 1;
+        h->cancel_latest = 0;
+    }
+    if (op == OP_INQUIRY_CANCEL) {
+        h->cancel_pending++;
+        h->cancel_latest = 1;
+    }
+    if (op == OP_LE_SET_SCAN_ENABLE && len == 2) {
+        h->scan_pending++;
+        h->scan_enable = params[0] != 0;
+        if (h->scan_enable) h->scan_live = 1;
+    }
+}
+
 static enum submission submit_cmd(host_t *h, unsigned op, const void *p, int len, const link_t *page)
 {
     long previous = h->command_until;
@@ -119,6 +139,7 @@ static enum submission submit_cmd(host_t *h, unsigned op, const void *p, int len
         log_hex("trace cmd", op, p, len, h->hci.framed_events ? hci_diag_params(op, len) : 0);
     int admitted = command_admitted(h, setup_link, page);
     ok = admitted && h->hci.ops->cmd(h->hci.ctx, op, p, len);
+    if (admitted) search_submitted(h, op, p, len);
     if (!ok) {
         h->command_until = previous;
         if (result_link) result_link->result_until = previous_result;
@@ -1237,7 +1258,7 @@ void on_acl(host_t *h, const unsigned char *pkt, int len)
     if (!l || l->disconnecting || 4 + dlen > len) return;
     if (pb == 1) {                      /* continuation */
         if (!l->rx_need || l->rx_len + dlen > (int)sizeof l->rx) {
-            l->rx_need = 0;
+            l->rx_len = l->rx_need = 0;
             return;
         }
         memcpy(l->rx + l->rx_len, pkt + 4, (size_t)dlen);
@@ -1252,7 +1273,7 @@ void on_acl(host_t *h, const unsigned char *pkt, int len)
     l->check_unanswered = l->check_failures = 0;
     if (l->rx_need && l->rx_len >= l->rx_need) {
         int need = l->rx_need;
-        l->rx_need = 0;
+        l->rx_len = l->rx_need = 0;
         if (!setup_expired(l, l->last_acl))
             on_frame(h, l, le16(l->rx + 2), l->rx + 4, need - 4);
     }
@@ -1709,7 +1730,9 @@ void on_event(host_t *h, const unsigned char *ev, int len)
     trace_linking(h, ev, len);
     switch (ev[0]) {
     case 0x01:  /* Inquiry Complete */
-        if (!h->inquiring || len != 3 || ev[1] != 1) break;
+        if (len != 3 || ev[1] != 1) break;
+        h->inquiry_live = 0;
+        if (!h->inquiring) break;
         log_line("inquiry: finished");
         /* Something is always in range (at home, a TV at least): a whole
          * round with nothing heard means the radio is busy elsewhere. The
@@ -1887,6 +1910,17 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         break;
 
     case 0x0E:  /* Command Complete: credits, opcode, return parameters */
+        if (len == 6 && ev[1] == 4) {
+            unsigned op = le16(ev + 3);
+            if (op == OP_INQUIRY_CANCEL && h->cancel_pending) {
+                h->cancel_pending--;
+                if (!h->cancel_pending && h->cancel_latest && !ev[5]) h->inquiry_live = 0;
+            }
+            if (op == OP_LE_SET_SCAN_ENABLE && h->scan_pending) {
+                h->scan_pending--;
+                if (!h->scan_pending && !ev[5]) h->scan_live = h->scan_enable;
+            }
+        }
         if (len >= 5 && le16(ev + 3) == OP_INQUIRY &&
             h->inquiring != INQUIRY_PENDING) break;
         if (len >= 5 && le16(ev + 3) == 0x1405) {
@@ -1918,6 +1952,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         if (len == 6 && ev[1] == 4 &&
             inquiry_status_owned(h->inquiring == INQUIRY_PENDING, le16(ev + 4))) {
             log_line("inquiry: controller answered (status=0x%02x)", ev[2]);
+            if (ev[2]) h->inquiry_live = 0;
             if (ev[2] == 0x0C) {
                 /* Keep the existing wait, but a refused search is not ours to cancel. */
                 h->inquiring = INQUIRY_BUSY;
@@ -2399,10 +2434,24 @@ static int has_pad(const host_t *h)
 
 int host_pausing(const host_t *h) { return h && h->pause_requested; }
 
+pause_status host_pause_status(const host_t *h, long now)
+{
+    if (!h || h->opening || h->closing || h->dead || !has_pad(h)) return PAUSE_NO_PAD;
+    if ((h->ev.pair_request && *h->ev.pair_request) || h->pair_pending_s ||
+        pairing_busy(h, now) || h->fresh.due || h->inquiring || h->inquiry_live ||
+        h->cancel_pending || h->le_scanning || h->scan_live || h->scan_pending)
+        return PAUSE_SEARCH;
+    if (h->reply_waits || (h->hci.rx && !usb_rx_can_pause(h->hci.rx))) return PAUSE_RECEIVING;
+    for (int i = 0; i < HOST_MAX_PADS; i++)
+        if (h->links[i].used && (h->links[i].rx_need || h->links[i].rx_len))
+            return PAUSE_RECEIVING;
+    return PAUSE_AVAILABLE;
+}
+
 int host_request_pause(host_t *h)
 {
     /* The web server also runs inside synchronous waits. Only latch here. */
-    if (!h || h->closing || h->dead || h->pause_requested || !has_pad(h)) return 0;
+    if (host_pausing(h) || host_pause_status(h, now_ms()) != PAUSE_AVAILABLE) return 0;
     h->pause_requested = 1;
     return 1;
 }
@@ -2418,6 +2467,7 @@ void pause_transition(host_t *h, pause_action action, long now)
 {
     if (action == PAUSE_BEGIN) {
         h->pause_started = now;
+        h->pause_until = now + 60000;
         for (int i = 0; i < HOST_MAX_PADS; i++) {
             link_t *l = &h->links[i];
             if (!l->used) continue;
@@ -2462,18 +2512,30 @@ void host_poll(host_t *h, int timeout_ms)
     if (h->pause_requested) {
         if (!host_running(h)) return;
         now = now_ms();
-        pause_action action = radio_pause_decide(1, has_pad(h), h->pause_started, h->pause_until, now);
-        if (action == PAUSE_IDLE) h->pause_requested = 0;
-        pause_transition(h, action, now);
-        if (h->pause_started) {
-            /* USB STOP is asynchronous. Count only time with both reads gone. */
-            if (!h->pause_until && apply_read_plan(h)) {
-                h->pause_until = now_ms() + 60000;
-                log_line("DualSense pause: started (60 s)");
-            } else if (!h->pause_until && now - h->pause_started >= 2000) {
+        pause_action action = radio_pause_decide(1, host_pause_status(h, now) == PAUSE_AVAILABLE,
+                                                 h->pause_started, h->pause_until, now);
+        if (action == PAUSE_BEGIN) {
+            /* STOP may reap another fragment. Never start the pause or
+             * neutralize the pad until both endpoints are safely idle. */
+            if (!h->pause_drain) h->pause_drain = now;
+            int ready = apply_read_plan(h);
+            if (!host_running(h)) return;
+            now = now_ms();
+            if (host_pause_status(h, now) != PAUSE_AVAILABLE) action = PAUSE_IDLE;
+            else if (!ready && now - h->pause_drain >= 2000) {
                 log_line("DualSense pause: USB cancellation not confirmed");
                 h->dead = 1;
+                action = PAUSE_IDLE;
+            } else if (!ready) {
+                action = PAUSE_WAIT;
+            } else {
+                log_line("DualSense pause: started (60 s)");
             }
+        }
+        if (action != PAUSE_WAIT) h->pause_drain = 0;
+        if (action == PAUSE_IDLE) h->pause_requested = 0;
+        pause_transition(h, action, now);
+        if (h->pause_requested) {
             if (timeout_ms > 0) usleep(1000 * timeout_ms);
             return;
         }

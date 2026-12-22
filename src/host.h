@@ -45,6 +45,8 @@ host_t *host_open(hci_t hci, const char *db_path, const host_events *ev);
 void    host_close(host_t *h);
 
 void host_poll(host_t *h, int timeout_ms);
+typedef enum { PAUSE_AVAILABLE, PAUSE_NO_PAD, PAUSE_SEARCH, PAUSE_RECEIVING } pause_status;
+pause_status host_pause_status(const host_t *h, long now);
 int host_request_pause(host_t *h);
 int host_pausing(const host_t *h);
 

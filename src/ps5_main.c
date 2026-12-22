@@ -160,7 +160,7 @@ static void on_state(void *ud, int slot, const pad_state *st)
     uint32_t combo = 0;
 
     (void)ud;
-    if (host_pausing(g_host)) {
+    if (g_host && host_pause_left(g_host)) {
         vpad_neutral(slot);
         return;
     }
@@ -440,7 +440,7 @@ int main(void)
         if (!running(NULL)) break;
         if (g_vpad_ok) {
             vpad_poll(now);
-            if (host_pausing(g_host))
+            if (g_host && host_pause_left(g_host))
                 for (int i = 0; i < HOST_MAX_PADS; i++)
                     if (host_connected(g_host, i)) vpad_neutral(i);
         }

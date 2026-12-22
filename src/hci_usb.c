@@ -290,10 +290,19 @@ static int op_set_reads(void *ctx, int events, int acl, long event_until, const 
     c->event_until = event_until;
     c->read_reason = reason;
     reap(c);                       /* nonblocking; never calls the host */
+    /* A completion between admission and STOP can open a new frame.
+     * Keep servicing it; the host rechecks the same queues after this call. */
+    if (!events && !acl && !c->dead && !c->closing && !usb_rx_can_pause(&c->rx)) {
+        c->ev_want = c->acl_want = 1;
+        c->event_until = LONG_MAX;
+        c->read_reason = "continuous";
+        keep_reads_pending(c);
+        return 0;
+    }
     ready = keep_reads_pending(c);
     if (!events && !acl && ready) {
         /* Do not replay a button held before cancellation after a minute. */
-        usb_rx_pause(&c->rx);
+        ready = usb_rx_pause(&c->rx);
     }
     if (events && now_ms() >= event_until) ready = 0;
     return ready && !c->dead && !c->closing;
@@ -739,5 +748,6 @@ int hci_usb_open(hci_t *out)
     out->ops = &k_usb_ops;
     out->ctx = c;
     out->framed_events = 0;
+    out->rx = &c->rx;
     return 1;
 }

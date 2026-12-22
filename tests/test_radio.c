@@ -150,6 +150,7 @@ static void pause_split_reports(void)
         l->le_s.nch = 1;
         l->le_s.ch[0] = (gatt_char){.value=9, .uuid=0x2a4d, .rtype=1};
     }
+    CHECK(host_request_pause(&h));
     on_acl(&h, classic, sizeof classic - 4);
     on_acl(&h, le, sizeof le - 4);
     CHECK(h.links[0].rx_len == 11 && h.links[0].rx_need == 15);
@@ -165,7 +166,9 @@ static void pause_split_reports(void)
     sdp->t_sdp = att->le_s.t_req = tick - 20;
     att->le_s.map_len = 1;
     att->le_s.map[0] = 5;
-    CHECK(host_request_pause(&h));
+    /* A fragment after the request now vetoes entry. Force the transition
+     * separately to retain the original defense-in-depth replay checks. */
+    CHECK(host_pause_status(&h, tick) == PAUSE_RECEIVING);
     pause_transition(&h, PAUSE_BEGIN, tick);
     h.pause_until = tick + 60000;
     tick += 59999;
@@ -197,27 +200,144 @@ static void deliver_event(void *ctx, const uint8_t *ev, int len)
     on_event(ctx, ev, len);
 }
 
+static void expect_pause_refused(host_t *h)
+{
+    CHECK(!host_request_pause(h) && !host_pausing(h));
+    h->pause_requested = 0;
+}
+
+static void pause_admission(void)
+{
+    usb_rx rx = {0};
+    volatile int pair = 1;
+    host_t h = {.ev.pair_request=&pair, .hci.rx=&rx};
+    h.links[0].used = h.links[0].connected = h.links[0].ready = 1;
+    expect_pause_refused(&h);
+    pair = 0;
+    h.pair_until = LONG_MAX;
+    expect_pause_refused(&h);
+    h.pair_until = 0;
+    h.pair_pending_s = 60;
+    expect_pause_refused(&h);
+    h.pair_pending_s = 0;
+    for (int i = INQUIRY_PENDING; i <= INQUIRY_BUSY; i++) {
+        h.inquiring = i;
+        expect_pause_refused(&h);
+    }
+    h.inquiring = INQUIRY_IDLE;
+    h.le_scanning = 1;
+    expect_pause_refused(&h);
+    h.le_scanning = 0;
+    h.reply_waits = 1;
+    expect_pause_refused(&h);
+    h.reply_waits = 0;
+    search_submitted(&h, OP_INQUIRY, NULL, 0);
+    expect_pause_refused(&h);
+    search_submitted(&h, OP_INQUIRY_CANCEL, NULL, 0);
+    on_event(&h, (const unsigned char[]){1,1,0}, 3);
+    expect_pause_refused(&h);
+    on_event(&h, (const unsigned char[]){14,4,1,2,4,0}, 6);
+    CHECK(!h.inquiry_live && !h.cancel_pending);
+    /* An old Cancel completion cannot end a newer inquiry. */
+    search_submitted(&h, OP_INQUIRY_CANCEL, NULL, 0);
+    search_submitted(&h, OP_INQUIRY, NULL, 0);
+    on_event(&h, (const unsigned char[]){14,4,1,2,4,0}, 6);
+    expect_pause_refused(&h);
+    on_event(&h, (const unsigned char[]){1,1,0}, 3);
+    CHECK(host_pause_status(&h, 0) == PAUSE_AVAILABLE);
+    h.inquiring = INQUIRY_PENDING;
+    search_submitted(&h, OP_INQUIRY, NULL, 0);
+    on_event(&h, (const unsigned char[]){15,4,1,1,1,4}, 6);
+    CHECK(host_pause_status(&h, 0) == PAUSE_AVAILABLE);
+    search_submitted(&h, OP_LE_SET_SCAN_ENABLE, (const unsigned char[]){1,0}, 2);
+    expect_pause_refused(&h);
+    on_event(&h, (const unsigned char[]){14,4,1,12,32,0}, 6);
+    CHECK(!h.scan_pending);
+    expect_pause_refused(&h);
+    search_submitted(&h, OP_LE_SET_SCAN_ENABLE, (const unsigned char[]){0,0}, 2);
+    expect_pause_refused(&h);
+    on_event(&h, (const unsigned char[]){14,4,1,12,32,1}, 6);
+    expect_pause_refused(&h);
+    search_submitted(&h, OP_LE_SET_SCAN_ENABLE, (const unsigned char[]){0,0}, 2);
+    on_event(&h, (const unsigned char[]){14,4,1,12,32,0}, 6);
+    h.links[3].used = 1;
+    h.links[3].rx_need = 15;
+    h.links[3].rx_len = 11;
+    expect_pause_refused(&h);
+    h.links[3].rx_len = h.links[3].rx_need = 0;
+    const unsigned char part[] = {1,32,4,0,11,0,66,0};
+    CHECK(usb_acl_feed(&rx.acl, part, sizeof part) == 1);
+    expect_pause_refused(&h);
+    rx.acl.count = 0;
+    CHECK(host_request_pause(&h));
+    /* The outer poll must veto a new fragment after the HTTP latch. */
+    const unsigned char prefix[] = {0x2f,255,1};
+    evstream_feed(&rx.es, prefix, sizeof prefix, 1000, deliver_event, &h);
+    CHECK(host_pause_status(&h, 1000) == PAUSE_RECEIVING);
+    CHECK(!usb_rx_pause(&rx) && rx.es.len == 3);
+    CHECK(radio_pause_decide(h.pause_requested, host_pause_status(&h, 1000) == PAUSE_AVAILABLE,
+                             0, 0, 1000) == PAUSE_IDLE);
+}
+
+static void pause_inquiry_data(void)
+{
+    const unsigned char disconnect[] = {5,4,0,1,0,0x13};
+    for (int variant = 0; variant < 4; variant++) {
+        unsigned char data[257] = {0x2f,255,1,1,2,3,4,5,6,2,0,8,5,0,0,0,0xd0};
+        int len = 257, split = 256;
+        if (variant == 1) {
+            data[17] = 0xdf; data[18] = 0xff; data[19] = 0x4c;
+            data[241] = 15; data[242] = 9;
+            memcpy(data+243, "Pro Controller", 14);
+            split = 240;
+        } else if (variant == 2) {
+            data[0] = 0x22; data[1] = 15;
+            len = 17; split = 16;
+        } else if (variant == 3) {
+            data[17] = 239; data[18] = 9;
+            memset(data+19, 'X', 238);
+        }
+        usb_rx rx = {0};
+        host_t h = {.hci.rx=&rx};
+        h.links[0].handle = h.links[0].used = h.links[0].connected = h.links[0].ready = 1;
+        for (int i = 0; i < split; i += 16)
+            evstream_feed(&rx.es, data+i, 16, 1000+i/16, deliver_event, &h);
+        CHECK(rx.es.len == split);
+        expect_pause_refused(&h);
+        if (variant == 1) evstream_feed(&rx.es, data+split, 16, 1015, deliver_event, &h);
+        evstream_feed(&rx.es, data+len-1, 1, 1016, deliver_event, &h);
+        CHECK(!rx.es.len && h.round_heard == 1 && !h.bad_inquiry);
+        CHECK(host_pause_status(&h, 1016) == PAUSE_AVAILABLE);
+        h.ev.running = stop_requested;
+        evstream_feed(&rx.es, disconnect, sizeof disconnect, 1017, deliver_event, &h);
+        CHECK(!rx.es.len && !h.links[0].used);
+    }
+}
+
 static void pause_split_inquiry(void)
 {
     unsigned char inquiry[257] = {0x2f,255,1,1,2,3,4,5,6,2,0,8,5,0,0,0,0,2,8,'X'};
     const unsigned char disconnect[] = {5,4,0,1,0,0x13};
     for (int tail = 0; tail <= 1; tail++) {
-        host_t h = {.ev.running=stop_requested};
         usb_rx rx = {0};
-        h.links[0].handle = h.links[0].used = h.links[0].connected = 1;
+        host_t h = {.hci.rx=&rx};
+        h.links[0].handle = h.links[0].used = h.links[0].connected = h.links[0].ready = 1;
         for (int i = 0; i < 4; i++)
             evstream_feed(&rx.es, inquiry + 64*i, 64, 3500359+i, deliver_event, &h);
         CHECK(rx.es.len == 256);
-        usb_rx_pause(&rx);
-        if (tail) evstream_feed(&rx.es, inquiry + 256, 1, 3560365, deliver_event, &h);
-        evstream_feed(&rx.es, disconnect, sizeof disconnect, 3560366, deliver_event, &h);
+        expect_pause_refused(&h);
+        CHECK(!usb_rx_pause(&rx) && rx.es.len == 256);
+        if (tail) evstream_feed(&rx.es, inquiry + 256, 1, 3500365, deliver_event, &h);
+        h.ev.running = stop_requested;
+        /* Without the tail, the ordinary stream timeout discards the prefix. */
+        evstream_feed(&rx.es, disconnect, sizeof disconnect, tail ? 3500366 : 3560366, deliver_event, &h);
         CHECK(!rx.es.len && !h.links[0].used);
     }
 }
 
 static void paused_link(void)
 {
-    host_t h = {.pair_until=3510359, .fresh.due=3501359, .repage_at=3502359};
+    host_t h = {0};
     link_t *l = h.links;
     radio_cmd cmds[RADIO_CMD_MAX];
     radio_reads_in in = {.open=1, .used_links=1, .paused=1, .reply_until=3510359};
@@ -231,6 +351,11 @@ static void paused_link(void)
     l->auth_retry_at = -1;
     l->le_s.retry_at = tick + 200;
     CHECK(host_request_pause(&h) && !host_request_pause(&h));
+    /* Exercise timer shifting independently of the stricter entry gate. */
+    h.pair_until = 3510359;
+    h.fresh.due = 3501359;
+    h.repage_at = 3502359;
+    CHECK(host_pause_status(&h, tick) == PAUSE_SEARCH);
     CHECK(radio_pause_decide(1, 1, 0, 0, tick) == PAUSE_BEGIN);
     pause_transition(&h, PAUSE_BEGIN, tick);
     CHECK(!l->st.buttons && !l->st.l2 && l->st.lx == 128 && l->st.ly == 128 &&
@@ -1294,6 +1419,8 @@ int main(void)
     continuous_and_diagnostics();
     paused_link();
     pause_split_reports();
+    pause_admission();
+    pause_inquiry_data();
     pause_split_inquiry();
     test_fragment_discovery_echo();
     test_key_trace();

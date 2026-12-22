@@ -16,7 +16,7 @@ typedef struct {
     int head, count;
 } ring;
 
-typedef struct {
+typedef struct usb_rx {
     ring events, acl;
     evstream es;
 } usb_rx;
@@ -59,10 +59,27 @@ static inline unsigned usb_acl_feed(ring *acl, const unsigned char *p, int n)
     return seen;
 }
 
-static inline void usb_rx_pause(usb_rx *rx)
+/* Completions can race USB STOP. Do not discard the start of a frame
+ * waiting in the ACL ring, even before on_acl has seen it. */
+static inline int usb_rx_can_pause(const usb_rx *rx)
 {
+    if (rx->es.len) return 0;
+    for (int i = 0; i < rx->acl.count; i++) {
+        int slot = (rx->acl.head + i) % RING;
+        const unsigned char *p = rx->acl.pkt[slot];
+        int n = rx->acl.len[slot];
+        if (n < 8 || (le16(p) & 0x3000) == 0x1000 ||
+            le16(p + 2) + 4 != (unsigned)n || le16(p + 4) + 8 != (unsigned)n)
+            return 0;
+    }
+    return 1;
+}
+
+static inline int usb_rx_pause(usb_rx *rx)
+{
+    if (!usb_rx_can_pause(rx)) return 0;
     rx->acl.count = 0;
-    evstream_pause(&rx->es);
+    return 1;
 }
 
 #endif
