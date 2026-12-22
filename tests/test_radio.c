@@ -4,6 +4,7 @@
 #include "../src/host_int.h"
 #include "../src/log.h"
 #include "../src/evstream.h"
+#include "../src/usb_rx.h"
 #include "../src/hci_diag.h"
 #include "../src/util.h"
 
@@ -119,6 +120,100 @@ static void inquiry_ownership_table(void)
 
 static long tick;
 static long test_time(void) { return tick; }
+
+static void count_input(void *ctx, int slot, const pad_state *st)
+{
+    int *counts = ctx;
+    CHECK(slot == 0 || slot == 1);
+    if (slot < 0 || slot > 1) return;
+    if (!counts[slot]) CHECK(!st->buttons && st->lx == 128);
+    counts[slot]++;
+}
+
+static void pause_split_reports(void)
+{
+    /* Review's Classic interrupt report and a second, LE ATT notification.
+     * Both have the same four missing bytes, none carrying Cross or LX. */
+    unsigned char classic[] = {1,0x20,11,0, 11,0,0x42,0, 0xa1,1,20,128,128,128,0x28,0,0,0,0};
+    unsigned char le[] = {2,0,13,0, 13,0,4,0, 0x1b,9,0,1,20,128,128,128,0x28,0,0,0,0};
+    int counts[2] = {0};
+    host_t h = {.ev = {.on_state=count_input, .ud=counts}};
+    ph_clock_hook = test_time;
+    tick = 3500359;
+    for (int i = 0; i < 2; i++) {
+        link_t *l = link_new(&h, (const unsigned char[]){1,2,3,4,5,(unsigned char)i});
+        l->connected = l->ready = l->announced = 1;
+        l->handle = i + 1;
+        l->prof = profile_find(0x054c, 0x05c4);
+        l->le = i;
+        l->intr.st = CH_OPEN;
+        l->le_s.nch = 1;
+        l->le_s.ch[0] = (gatt_char){.value=9, .uuid=0x2a4d, .rtype=1};
+    }
+    on_acl(&h, classic, sizeof classic - 4);
+    on_acl(&h, le, sizeof le - 4);
+    CHECK(h.links[0].rx_len == 11 && h.links[0].rx_need == 15);
+    CHECK(h.links[1].rx_len == 13 && h.links[1].rx_need == 17);
+    /* Discovery on other slots: complete SDP and ATT responses are
+     * transaction progress, not input fragments. Retain their offsets. */
+    link_t *sdp = &h.links[2], *att = &h.links[3];
+    sdp->used = att->used = att->le = 1;
+    sdp->sdp_len = 1;
+    sdp->sdp_buf[0] = 0x35;
+    sdp->sdp_cont_len = 1;
+    sdp->sdp_cont[0] = 9;
+    sdp->t_sdp = att->le_s.t_req = tick - 20;
+    att->le_s.map_len = 1;
+    att->le_s.map[0] = 5;
+    CHECK(host_request_pause(&h));
+    pause_transition(&h, PAUSE_BEGIN, tick);
+    h.pause_until = tick + 60000;
+    tick += 59999;
+    host_poll(&h, 0);
+    pause_transition(&h, PAUSE_END, ++tick);
+    CHECK(sdp->sdp_len == 1 && sdp->sdp_buf[0] == 0x35 &&
+          sdp->sdp_cont_len == 1 && sdp->sdp_cont[0] == 9 && sdp->t_sdp == tick - 20);
+    CHECK(att->le_s.map_len == 1 && att->le_s.map[0] == 5 && att->le_s.t_req == tick - 20);
+    tick++;
+    for (int i = 0; i < 2; i++) {
+        link_t *l = &h.links[i];
+        unsigned char tail[] = {(unsigned char)(i+1),0x10,4,0,0,0,0,0};
+        CHECK(!l->rx_len && !l->rx_need);
+        on_acl(&h, tail, sizeof tail);
+        CHECK(counts[i] == 1 && !l->st.buttons && l->st.lx == 128);
+        CHECK(l->last_acl == tick - 1);
+    }
+    classic[2] += 4;
+    le[2] += 4;
+    on_acl(&h, classic, sizeof classic);
+    on_acl(&h, le, sizeof le);
+    for (int i = 0; i < 2; i++)
+        CHECK(counts[i] == 2 && (h.links[i].st.buttons & PAD_CROSS) && h.links[i].st.lx == 20);
+    ph_clock_hook = NULL;
+}
+
+static void deliver_event(void *ctx, const uint8_t *ev, int len)
+{
+    on_event(ctx, ev, len);
+}
+
+static void pause_split_inquiry(void)
+{
+    unsigned char inquiry[257] = {0x2f,255,1,1,2,3,4,5,6,2,0,8,5,0,0,0,0,2,8,'X'};
+    const unsigned char disconnect[] = {5,4,0,1,0,0x13};
+    for (int tail = 0; tail <= 1; tail++) {
+        host_t h = {.ev.running=stop_requested};
+        usb_rx rx = {0};
+        h.links[0].handle = h.links[0].used = h.links[0].connected = 1;
+        for (int i = 0; i < 4; i++)
+            evstream_feed(&rx.es, inquiry + 64*i, 64, 3500359+i, deliver_event, &h);
+        CHECK(rx.es.len == 256);
+        usb_rx_pause(&rx);
+        if (tail) evstream_feed(&rx.es, inquiry + 256, 1, 3560365, deliver_event, &h);
+        evstream_feed(&rx.es, disconnect, sizeof disconnect, 3560366, deliver_event, &h);
+        CHECK(!rx.es.len && !h.links[0].used);
+    }
+}
 
 static void paused_link(void)
 {
@@ -1198,6 +1293,8 @@ int main(void)
     test_orphan_key_fragment();
     continuous_and_diagnostics();
     paused_link();
+    pause_split_reports();
+    pause_split_inquiry();
     test_fragment_discovery_echo();
     test_key_trace();
     fresh_key_retry();

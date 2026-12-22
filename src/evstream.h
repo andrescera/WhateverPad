@@ -17,6 +17,7 @@
 typedef struct {
     uint8_t buf[EVSTREAM_MAX + 16];
     int len;
+    int interrupted;               /* maximum remaining bytes of a paused event */
     long t_last;                    /* when the last piece arrived */
     unsigned dropped;               /* half events given up on */
 } evstream;
@@ -24,6 +25,7 @@ typedef struct {
 typedef void (*evstream_emit)(void *ctx, const uint8_t *event, int len);
 
 void evstream_init(evstream *s);
+void evstream_pause(evstream *s);
 
 /* Feeds one piece; calls emit for every event completed by it. */
 void evstream_feed(evstream *s, const uint8_t *piece, int len, long now,

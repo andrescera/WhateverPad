@@ -2421,6 +2421,8 @@ void pause_transition(host_t *h, pause_action action, long now)
         for (int i = 0; i < HOST_MAX_PADS; i++) {
             link_t *l = &h->links[i];
             if (!l->used) continue;
+            /* A resumed ACL continuation must not complete an old L2CAP frame. */
+            l->rx_len = l->rx_need = 0;
             pad_state_reset(&l->st);
             if (l->announced && h->ev.on_state) h->ev.on_state(h->ev.ud, i, &l->st);
         }
