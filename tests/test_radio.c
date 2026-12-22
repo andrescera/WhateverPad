@@ -121,6 +121,106 @@ static void inquiry_ownership_table(void)
 static long tick;
 static long test_time(void) { return tick; }
 
+static void inquiry_expiry_table(void)
+{
+    /* R3: last Inquiry at +59996, expiry poll at +60000, next drain
+     * at +60004. Order variants use the same production reply handlers.
+     * A/R: status accepted/refused, D: Inquiry Complete, +/-: Cancel
+     * completion, S: scan disabled. Each digit is availability after it. */
+    static const struct { const char *before, *after, *available; } cases[] = {
+        {"", "RS-", "001"}, {"", "-SR", "001"}, {"", "R-S", "001"},
+        {"", "SR+", "001"}, {"", "S+R", "011"}, {"", "S+A", "011"},
+        {"", "AS+", "001"}, {"A", "S+", "01"}, {"A", "S-D", "001"},
+        {"", "-SAD", "0001"}, {"", "DS-", "001"}, {"A", "D-S", "001"},
+        {"A", "RS-D", "0001"}, {"", "S-", "00"}, {"", "SR", "00"},
+    };
+    const unsigned char accepted[] = {15,4,0,1,1,4}, refused[] = {15,4,12,1,1,4};
+    const unsigned char done[] = {1,1,0}, scan[] = {14,4,1,12,32,0};
+    const unsigned char cancelled[] = {14,4,1,2,4,0}, failed[] = {14,4,1,2,4,12};
+    const unsigned char cancel_error[] = {15,4,12,1,2,4}, inquiry_error[] = {14,4,1,1,4,1};
+    ph_clock_hook = test_time;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        volatile int pair = 0;
+        host_t h = {.pair_until=60000, .ev.pair_request=&pair};
+        h.links[0].used = h.links[0].connected = h.links[0].ready = 1;
+        tick = 59996;
+        search_submitted(&h, OP_INQUIRY, NULL, 0);
+        h.inquiring = INQUIRY_PENDING;
+        CHECK(host_pause_status(&h, tick) == PAUSE_SEARCH);
+        if (*cases[i].before) on_event(&h, accepted, sizeof accepted);
+        tick = 60000;
+        CHECK(host_pause_status(&h, tick) == PAUSE_SEARCH);
+        search_submitted(&h, OP_LE_SET_SCAN_ENABLE, (const unsigned char[]){0,0}, 2);
+        search_submitted(&h, OP_INQUIRY_CANCEL, NULL, 0);
+        h.inquiring = INQUIRY_IDLE; /* scheduler released by the expiry poll */
+        tick = 60004;
+        printf("Inquiry expiry: %s | %s\n", cases[i].before, cases[i].after);
+        for (int j = 0; cases[i].after[j]; j++) {
+            char c = cases[i].after[j];
+            const unsigned char *event = c == 'A' ? accepted : c == 'R' ? refused :
+                c == 'S' ? scan : c == 'D' ? done : c == '+' ? cancelled : failed;
+            on_event(&h, event, event[1]+2);
+            CHECK(h.inquiring == INQUIRY_IDLE);
+            CHECK(host_pause_status(&h, tick) ==
+                  (cases[i].available[j] == '1' ? PAUSE_AVAILABLE : PAUSE_SEARCH));
+        }
+        tick += 600000;
+        int settled = cases[i].available[strlen(cases[i].after)-1] == '1';
+        CHECK(host_request_pause(&h) == settled);
+        h.pause_requested = 0;
+        pair = 1;
+        CHECK(host_pause_status(&h, tick) == PAUSE_SEARCH);
+        h.closing = 1;
+        CHECK(!host_request_pause(&h));
+    }
+    /* An explicit command error is terminal even in the alternate envelope.
+     * A successful Cancel does not authorize a delayed status to act on I2. */
+    host_t h = {0};
+    h.links[0].used = h.links[0].connected = h.links[0].ready = 1;
+    search_submitted(&h, OP_INQUIRY, NULL, 0);
+    search_submitted(&h, OP_INQUIRY_CANCEL, NULL, 0);
+    on_event(&h, inquiry_error, sizeof inquiry_error);
+    CHECK(!h.inquiry_live && host_pause_status(&h, tick) == PAUSE_SEARCH);
+    on_event(&h, cancel_error, sizeof cancel_error);
+    CHECK(host_pause_status(&h, tick) == PAUSE_AVAILABLE);
+    search_submitted(&h, OP_INQUIRY, NULL, 0);
+    search_submitted(&h, OP_INQUIRY_CANCEL, NULL, 0);
+    on_event(&h, cancelled, sizeof cancelled);
+    CHECK(host_pause_status(&h, tick) == PAUSE_AVAILABLE);
+    search_submitted(&h, OP_INQUIRY, NULL, 0);
+    h.inquiring = INQUIRY_PENDING;
+    on_event(&h, refused, sizeof refused);
+    CHECK(h.inquiring == INQUIRY_PENDING && h.inquiry_live);
+    on_event(&h, accepted, sizeof accepted);
+    CHECK(h.inquiring == INQUIRY_ACTIVE);
+    on_event(&h, done, sizeof done);
+    CHECK(host_pause_status(&h, tick) == PAUSE_AVAILABLE);
+    /* The poll sees a busy refusal before expiry, not after it. The
+     * existing backoff belongs to the search, not to the live command. */
+    tick = 59996;
+    h.pair_until = 60000;
+    search_submitted(&h, OP_INQUIRY, NULL, 0);
+    h.inquiring = INQUIRY_PENDING;
+    on_event(&h, refused, sizeof refused);
+    CHECK(!h.inquiry_live && h.inquiring == INQUIRY_BUSY);
+    CHECK(host_pause_status(&h, tick) == PAUSE_SEARCH);
+    tick = 60000;
+    h.inquiring = INQUIRY_IDLE;
+    CHECK(host_pause_status(&h, tick) == PAUSE_AVAILABLE);
+    /* Another Pair cannot overwrite a submitted or accepted round. */
+    search_submitted(&h, OP_INQUIRY, NULL, 0);
+    CHECK(!send_cmd(&h, OP_INQUIRY, NULL, 0));
+    on_event(&h, refused, sizeof refused - 1);
+    CHECK(host_pause_status(&h, tick) == PAUSE_SEARCH);
+    on_event(&h, accepted, sizeof accepted);
+    CHECK(!send_cmd(&h, OP_INQUIRY, NULL, 0));
+    on_event(&h, refused, sizeof refused);
+    CHECK(host_pause_status(&h, tick) == PAUSE_SEARCH);
+    on_event(&h, done, sizeof done);
+    CHECK(host_pause_status(&h, tick) == PAUSE_AVAILABLE);
+    ph_clock_hook = NULL;
+}
+
 static void count_input(void *ctx, int slot, const pad_state *st)
 {
     int *counts = ctx;
@@ -1427,6 +1527,7 @@ int main(void)
     fresh_key_retry();
     opening_stop_table();
     inquiry_ownership_table();
+    inquiry_expiry_table();
     stop_during_first_wait();
     disconnect_table();
     check_failure_table();

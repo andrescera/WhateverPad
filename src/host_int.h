@@ -304,7 +304,9 @@ struct host {
 
     long pair_until;
     unsigned cancel_pending, scan_pending;
-    int inquiry_live, cancel_latest, scan_live, scan_enable;
+    enum { INQUIRY_ENDED, INQUIRY_SENT, INQUIRY_ACCEPTED } inquiry_live;
+    unsigned cancelled_statuses; /* Cancel completed before its Inquiry status */
+    int cancel_latest, scan_live, scan_enable;
     int pause_requested;
     long pause_drain, pause_started, pause_until;
     long purge_at;                  /* when stale links were last cleared */

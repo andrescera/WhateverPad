@@ -91,7 +91,7 @@ int command_admitted(host_t *h, const link_t *setup, const link_t *page)
 void search_submitted(host_t *h, unsigned op, const unsigned char *params, int len)
 {
     if (op == OP_INQUIRY) {
-        h->inquiry_live = 1;
+        h->inquiry_live = INQUIRY_SENT;
         h->cancel_latest = 0;
     }
     if (op == OP_INQUIRY_CANCEL) {
@@ -119,6 +119,9 @@ static enum submission submit_cmd(host_t *h, unsigned op, const void *p, int len
     if (len >= 6 && (op == OP_IO_CAP_REPLY || op == OP_USER_CONFIRM_REPLY ||
                      op == OP_LINK_KEY_REPLY || op == OP_LINK_KEY_NEG_REPLY || op == OP_PIN_CODE_REPLY))
         setup_link = link_by_addr(h, p);
+    /* Inquiry statuses carry no generation. Do not replace the owner
+     * while an earlier Inquiry can still be running or awaiting status. */
+    if (op == OP_INQUIRY && h->inquiry_live) return NOT_SENT;
     if (setup_link && setup_expired(setup_link, now_ms())) return NOT_SENT;
     if (result_link) {
         long until = now_ms() + (result_link->le ? 4000 : T_SETUP_TIMEOUT);
@@ -1710,6 +1713,35 @@ static int accepts_security(const link_t *l)
     return l && !l->disconnecting && !setup_expired(l, now_ms());
 }
 
+static void inquiry_answer(host_t *h, unsigned status)
+{
+    /* Same-opcode statuses arrive in submission order. A Cancel can
+     * settle the live search before its status reaches this reader. */
+    if (h->cancelled_statuses) {
+        h->cancelled_statuses--;
+        return;
+    }
+    log_line("inquiry: controller answered (status=0x%02x)", status);
+    h->inquiry_live = status ? INQUIRY_ENDED : INQUIRY_ACCEPTED;
+    /* Expiry already retired the schedule. Don't restart it or touch Cancel. */
+    if (h->inquiring != INQUIRY_PENDING) return;
+    if (status == 0x0C) {
+        h->inquiring = INQUIRY_BUSY;
+        h->inq_started = now_ms();
+    } else {
+        h->inquiring = status ? INQUIRY_IDLE : INQUIRY_ACTIVE;
+    }
+}
+
+static void cancel_answer(host_t *h, unsigned status)
+{
+    if (!h->cancel_pending) return;
+    h->cancel_pending--;
+    if (h->cancel_pending || !h->cancel_latest || status) return;
+    if (h->inquiry_live == INQUIRY_SENT) h->cancelled_statuses++;
+    h->inquiry_live = INQUIRY_ENDED;
+}
+
 void on_event(host_t *h, const unsigned char *ev, int len)
 {
     unsigned char p[32];
@@ -1731,7 +1763,7 @@ void on_event(host_t *h, const unsigned char *ev, int len)
     switch (ev[0]) {
     case 0x01:  /* Inquiry Complete */
         if (len != 3 || ev[1] != 1) break;
-        h->inquiry_live = 0;
+        h->inquiry_live = INQUIRY_ENDED;
         if (!h->inquiring) break;
         log_line("inquiry: finished");
         /* Something is always in range (at home, a TV at least): a whole
@@ -1912,10 +1944,10 @@ void on_event(host_t *h, const unsigned char *ev, int len)
     case 0x0E:  /* Command Complete: credits, opcode, return parameters */
         if (len == 6 && ev[1] == 4) {
             unsigned op = le16(ev + 3);
-            if (op == OP_INQUIRY_CANCEL && h->cancel_pending) {
-                h->cancel_pending--;
-                if (!h->cancel_pending && h->cancel_latest && !ev[5]) h->inquiry_live = 0;
-            }
+            if (op == OP_INQUIRY_CANCEL) cancel_answer(h, ev[5]);
+            if (ev[5] && inquiry_status_owned(h->inquiry_live == INQUIRY_SENT ||
+                h->inquiring == INQUIRY_PENDING || h->cancelled_statuses, op))
+                inquiry_answer(h, ev[5]);
             if (op == OP_LE_SET_SCAN_ENABLE && h->scan_pending) {
                 h->scan_pending--;
                 if (!h->scan_pending && !ev[5]) h->scan_live = h->scan_enable;
@@ -1949,17 +1981,12 @@ void on_event(host_t *h, const unsigned char *ev, int len)
         if (len == 6 && ev[1] == 4 && ev[2] && le16(ev + 4) == OP_DISCONNECT &&
             !h->fresh.confirmed) h->fresh.due = 0;
         if (len >= 6 && le16(ev + 4) == 0x2025 && ev[2] != 0) h->le_pk_pending = 0;
-        if (len == 6 && ev[1] == 4 &&
-            inquiry_status_owned(h->inquiring == INQUIRY_PENDING, le16(ev + 4))) {
-            log_line("inquiry: controller answered (status=0x%02x)", ev[2]);
-            if (ev[2]) h->inquiry_live = 0;
-            if (ev[2] == 0x0C) {
-                /* Keep the existing wait, but a refused search is not ours to cancel. */
-                h->inquiring = INQUIRY_BUSY;
-                h->inq_started = now_ms();
-            } else {
-                h->inquiring = ev[2] ? INQUIRY_IDLE : INQUIRY_ACTIVE;
-            }
+        if (len == 6 && ev[1] == 4) {
+            unsigned op = le16(ev + 4);
+            if (op == OP_INQUIRY_CANCEL && ev[2]) cancel_answer(h, ev[2]);
+            if (inquiry_status_owned(h->inquiry_live == INQUIRY_SENT ||
+                h->inquiring == INQUIRY_PENDING || h->cancelled_statuses, op))
+                inquiry_answer(h, ev[2]);
         }
         if (len >= 6 && le16(ev + 4) == 0x200D) {     /* LE: its own handling */
             le_on_create_status(h, ev[2]);
@@ -2629,7 +2656,8 @@ void host_poll(host_t *h, int timeout_ms)
         log_line("pairing: the pause for the system is over");
         host_pair(h, s);
     }
-    if (now < h->pair_until && !h->inquiring && !linking && !h->repage_at && !h->fresh.due) start_inquiry(h);
+    if (now < h->pair_until && !h->inquiring && !h->inquiry_live && !linking &&
+        !h->repage_at && !h->fresh.due) start_inquiry(h);
     if (now >= h->pair_until && h->inquiring) {
         if (owns_inquiry(h)) send_cmd(h, OP_INQUIRY_CANCEL, NULL, 0);
         h->inquiring = 0;
