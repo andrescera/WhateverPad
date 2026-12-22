@@ -340,7 +340,7 @@ void le_on_create_status(host_t *h, int status)
         if (h->links[i].used && h->links[i].le && !h->links[i].connected && h->links[i].le_s.create_out)
             l = &h->links[i];
     if (!l) {
-        if (status) log_line("le: someone else's connection attempt was refused");
+        if (status) log_line("le: someone else's connection attempt was refused (status=0x%02x)", status);
         return;
     }
     e = &l->le_s;
@@ -359,7 +359,7 @@ void le_on_create_status(host_t *h, int status)
         h->le_rest_until = now_ms() + T_LE_REST;
         log_line("le pad %s: still refused; left alone for %d s", addr_str(l->addr), T_LE_REST / 1000);
     }
-    log_line("pad %s: connection refused", addr_str(l->addr));
+    log_line("pad %s: connection refused (status=0x%02x)", addr_str(l->addr), status);
     link_free(h, l);
 }
 
@@ -477,7 +477,7 @@ void le_on_meta(host_t *h, const unsigned char *ev, int len)
         if (!l || !l->le || l->connected) break;
         if (ev[1] == 0x02 && l->le_s.retry_at) break;  /* the attempt we cancelled ended */
         if (ev[1] != 0) {
-            log_line("le pad %s: connection failed", addr_str(l->addr));
+            log_line("le pad %s: connection failed (status=0x%02x)", addr_str(l->addr), ev[1]);
             link_free(h, l);
             break;
         }
@@ -838,7 +838,7 @@ void le_on_encryption(host_t *h, link_t *l, int status, int on)
         }
         return;
     }
-    log_line("le pad %s: encryption failed", addr_str(l->addr));
+    log_line("le pad %s: encryption failed (status=0x%02x)", addr_str(l->addr), status);
     if (e->bonded && !l->pairing && (status == 0x06 || status == 0x05)) {
         log_line("le pad %s: it forgot us; pair it again", addr_str(l->addr));
         db_forget(h, link_id_addr(l));

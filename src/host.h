@@ -45,6 +45,8 @@ host_t *host_open(hci_t hci, const char *db_path, const host_events *ev);
 void    host_close(host_t *h);
 
 void host_poll(host_t *h, int timeout_ms);
+int host_request_pause(host_t *h);
+int host_pausing(const host_t *h);
 
 /* Searches for pads in pairing mode for `seconds`. */
 int  host_pair(host_t *h, int seconds);

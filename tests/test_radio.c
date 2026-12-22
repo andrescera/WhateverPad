@@ -120,6 +120,68 @@ static void inquiry_ownership_table(void)
 static long tick;
 static long test_time(void) { return tick; }
 
+static void paused_link(void)
+{
+    host_t h = {.pair_until=3510359, .fresh.due=3501359, .repage_at=3502359};
+    link_t *l = h.links;
+    radio_cmd cmds[RADIO_CMD_MAX];
+    radio_reads_in in = {.open=1, .used_links=1, .paused=1, .reply_until=3510359};
+    ph_clock_hook = test_time;
+    tick = in.now = 3500359;
+    CHECK(!host_request_pause(&h));
+    l->used = l->ready = l->connected = 1;
+    l->st.buttons = PAD_CROSS;
+    l->st.l2 = 255;
+    l->last_acl = tick - 100;
+    l->auth_retry_at = -1;
+    l->le_s.retry_at = tick + 200;
+    CHECK(host_request_pause(&h) && !host_request_pause(&h));
+    CHECK(radio_pause_decide(1, 1, 0, 0, tick) == PAUSE_BEGIN);
+    pause_transition(&h, PAUSE_BEGIN, tick);
+    CHECK(!l->st.buttons && !l->st.l2 && l->st.lx == 128 && l->st.ly == 128 &&
+          l->st.rx == 128 && l->st.ry == 128);
+    CHECK(!host_goodbye(&h, cmds) && host_radio_busy(&h));
+    CHECK(radio_pause_decide(1, 1, tick, 0, tick) == PAUSE_WAIT);
+    h.pause_until = tick + 60000;
+    CHECK(!radio_reads_decide(in).events && !radio_reads_decide(in).acl);
+    CHECK(!command_admitted(&h, NULL, NULL));
+    CHECK(host_pause_left(&h) == 60);
+    tick += 59999;
+    host_poll(&h, 0); /* no transport: no reads or commands possible */
+    CHECK(host_pause_left(&h) == 1 && host_pairing_left(&h) == 10);
+    tick++;
+    CHECK(!host_pause_left(&h));
+    CHECK(radio_pause_decide(1, 1, h.pause_started, h.pause_until, tick) == PAUSE_END);
+    pause_transition(&h, PAUSE_END, tick);
+    CHECK(!host_pausing(&h) && command_admitted(&h, NULL, NULL));
+    CHECK(h.fresh.due == tick + 1000 && h.repage_at == tick + 2000);
+    CHECK(l->le_s.retry_at == tick + 200 && l->auth_retry_at == -1);
+    CHECK(host_pairing_left(&h) == 10 && l->last_acl == tick - 100);
+    CHECK(radio_link_check(tick, l->last_acl, 0, 3) == RADIO_LINK_NOTHING);
+    ph_clock_hook = NULL;
+}
+
+static void continuous_and_diagnostics(void)
+{
+    /* 0.9.10 Pair: the first 0x1005 wait ended at 874902. */
+    radio_reads_in in = {.open=1, .now=873902, .reply_until=874902};
+    CHECK(radio_reads_decide(in).acl == 1);
+    in.now = 874902;
+    CHECK(radio_reads_decide(in).events == 1);
+    const unsigned char status[] = {0x0f,4,0x0c,1,1,4};
+    const unsigned char addr[] = {6,0xfa,0xab,0xea,0xb6,0x98};
+    host_t h = {0};
+    unsigned long from = log_seq();
+    char text[512];
+    int trace = g_tune.trace;
+    g_tune.trace = 1;
+    on_event(&h, status, sizeof status);
+    g_tune.trace = trace;
+    log_since(from, text, sizeof text);
+    CHECK(strstr(text, "event=0x0f") && strstr(text, "status=0x0c") && strstr(text, "opcode=0x0401"));
+    CHECK(!strcmp(addr_str(addr), "98:B6:EA:AB:FA:06"));
+}
+
 static void fragment_output(void *ctx, const uint8_t *ev, int len)
 {
     host_t *h = ctx;
@@ -389,6 +451,9 @@ static void page_timeout(host_t h, int fresh)
     h.ev.running = NULL;
     if (fresh) {
         CHECK(!h.repage_at && !take_repage(&h, tick+500) && db_find(&h, h.last_call));
+        unsigned char rediscovered[14];
+        memcpy(rediscovered, h.last_call, sizeof rediscovered);
+        CHECK(prepare_pair(&h, rediscovered) != NULL);
     } else {
         CHECK(h.repage_left == 1 && !take_repage(&h, tick+499));
         CHECK(take_repage(&h, tick+500) && h.repage_left == 1);
@@ -430,6 +495,14 @@ static void fresh_key_retry(void)
     l->disconnect_until = radio_event_deadline(RADIO_WINDOW_DISCONNECT, tick, 0);
     fresh_disconnect(&h, l, tick);
     CHECK(h.fresh.due == 31780351 && !h.fresh.confirmed); /* D: request + 3000 */
+    {
+        host_t lost = h;
+        lost.ev.running = stop_requested;
+        link_step(&lost, lost.links, tick + 2000);
+        lost.ev.running = NULL;
+        CHECK(!lost.links[0].used && !take_repage(&lost, tick + 3000));
+        CHECK(prepare_pair(&lost, call) != NULL);
+    }
     cancelled_drops(&h, complete);
     tick = 31777385;
     h.ev.running = stop_requested;
@@ -460,6 +533,7 @@ static void fresh_key_retry(void)
         CHECK(l->disconnecting && !l->ssp_stage);
         link_step(&h, l, tick);
         CHECK(!l->used && !prepare_pair(&h, call) && db_find(&h, call));
+        CHECK(!host_pairing_left(&h));
     }
     /* D: new Pair during yield opens a saved reconnect window without
      * deletion. Only actual rediscovery with a free slot replaces the key. */
@@ -928,12 +1002,12 @@ static void event_window_table(void)
     unsigned i;
 
     printf("radio windows: ready native request 3500359\n");
-    CHECK(out.events == 0);
+    CHECK(out.events == 1);
     CHECK(out.acl == 1);
     CHECK(out.may_yield == 0);
     out = radio_reads_decide((radio_reads_in){
         .open = 1, .used_links = 1, .now = 3475245 });
-    CHECK(out.events == 0);
+    CHECK(out.events == 1);
     CHECK(out.acl == 1);
     for (i = 0; i < sizeof windows / sizeof windows[0]; i++) {
         long deadline = radio_event_deadline(windows[i].kind, windows[i].started, windows[i].attempt);
@@ -945,18 +1019,18 @@ static void event_window_table(void)
         CHECK(radio_reads_decide(in).events == 1);
         CHECK(radio_reads_decide(in).acl == 1);
         in.now++;
-        CHECK(radio_reads_decide(in).events == 0);
+        CHECK(radio_reads_decide(in).events == 1);
         CHECK(radio_reads_decide(in).acl == 1);
         in.reply_until = 0;       /* usable matching reply ends only this wait */
         in.now = windows[i].started + 3;
-        CHECK(radio_reads_decide(in).events == 0);
+        CHECK(radio_reads_decide(in).events == 1);
     }
     {
         radio_reads_in in = { .open = 1, .used_links = 2, .now = 3486005,
             .reply_until = 3486005, .output_until = 3486060 };
         CHECK(radio_reads_decide(in).events == 1);
         in.now = 3486060;
-        CHECK(radio_reads_decide(in).events == 0);
+        CHECK(radio_reads_decide(in).events == 1);
         CHECK(radio_reads_decide(in).acl == 1);
         in.own_until = 3487000;
         in.closing = 1;
@@ -967,13 +1041,13 @@ static void event_window_table(void)
         radio_reads_in in = { .open = 1, .now = 3336354, .own_until = 3336355 };
         CHECK(radio_reads_decide(in).events == 1);
         in.now++;
-        CHECK(radio_reads_decide(in).events == 0);
+        CHECK(radio_reads_decide(in).events == 1);
         in.reply_until = 3339355;  /* ending a short nested wait retains the outer one */
         in.output_until = 3336415;
         in.now = 3336415;
         CHECK(radio_reads_decide(in).events == 1);
         in.reply_until = 0;
-        CHECK(radio_reads_decide(in).events == 0);
+        CHECK(radio_reads_decide(in).events == 1);
         in.now = 3317218;
         in.reply_until = 3318217;
         CHECK(radio_reads_decide(in).events == 1);
@@ -982,11 +1056,11 @@ static void event_window_table(void)
         radio_reads_in in = { .open = 1, .now = 32052679,
             .reconnect_until = 32052680 };
         CHECK(radio_reads_decide(in).events == 1);
-        CHECK(radio_reads_decide(in).acl == 0);
+        CHECK(radio_reads_decide(in).acl == 1);
         in.now++;
-        CHECK(radio_reads_decide(in).events == 0);
+        CHECK(radio_reads_decide(in).events == 1);
         in.now++;
-        CHECK(radio_reads_decide(in).events == 0);
+        CHECK(radio_reads_decide(in).events == 1);
     }
     /* Acquisition survives CS, the full Pair window, and setup until ready. */
     {
@@ -1027,9 +1101,9 @@ static void read_schedule_table(void)
     } cases[] = {
         { "closed at 31437683", { .now = 31437683 }, 0, 0, 0 },
         { "closed with stale own flags", { .used_links = 1, .own_until = 31803670 }, 0, 0, 0 },
-        { "setup 31761543, seven 1021-byte buffers", { .open = 1, .reply_until = 31762543, .now = 31761543 }, 1, 0, 0 },
-        { "search 31763670", { .open = 1, .own_until = 31823670, .now = 31763670 }, 1, 0, 0 },
-        { "search one ms before full window", { .open = 1, .own_until = 31823670, .now = 31823669 }, 1, 0, 0 },
+        { "setup 31761543, seven 1021-byte buffers", { .open = 1, .reply_until = 31762543, .now = 31761543 }, 1, 1, 0 },
+        { "search 31763670", { .open = 1, .own_until = 31823670, .now = 31763670 }, 1, 1, 0 },
+        { "search one ms before full window", { .open = 1, .own_until = 31823670, .now = 31823669 }, 1, 1, 0 },
         { "Create 31772967", { .open = 1, .used_links = 1, .own_until = 31792967, .now = 31772967 }, 1, 1, 0 },
         { "Create CS success 31772971", { .open = 1, .used_links = 1, .own_until = 31792967, .now = 31772971 }, 1, 1, 0 },
         { "connection complete 31780566", { .open = 1, .used_links = 1, .own_until = 31810566, .now = 31780566 }, 1, 1, 0 },
@@ -1037,21 +1111,21 @@ static void read_schedule_table(void)
         { "encryption 31781506", { .open = 1, .used_links = 1, .own_until = 31810566, .now = 31781506 }, 1, 1, 0 },
         { "ready and search 31783291", { .open = 1, .used_links = 1, .own_until = 31823670, .now = 31783291 }, 1, 1, 0 },
         { "first 17-byte input 31783299", { .open = 1, .used_links = 1, .own_until = 31823670, .now = 31783299 }, 1, 1, 0 },
-        { "ready idle, foreign request 31915545", { .open = 1, .used_links = 1, .now = 31915545 }, 0, 1, 0 },
-        { "second foreign request 31962844", { .open = 1, .used_links = 1, .now = 31962844 }, 0, 1, 0 },
-        { "linked before yield expiry", { .open = 1, .used_links = 1, .now = 31945544, .yield_until = 31945545 }, 0, 1, 0 },
-        { "linked at yield expiry", { .open = 1, .used_links = 1, .now = 31945545, .yield_until = 31945545 }, 0, 1, 0 },
-        { "linked second expiry", { .open = 1, .used_links = 1, .now = 31992844, .yield_until = 31992844 }, 0, 1, 0 },
-        { "empty queued Pair before expiry", { .open = 1, .now = 31992843, .yield_until = 31992844 }, 0, 0, 0 },
-        { "empty at expiry, strict spacing", { .open = 1, .now = 31992844, .yield_until = 31992844 }, 0, 0, 0 },
-        { "empty after expiry", { .open = 1, .now = 31992845, .yield_until = 31992844 }, 0, 0, 1 },
-        { "third sync wait beyond 2000ms", { .open = 1, .reply_until = 31766553, .now = 31765554 }, 1, 0, 0 },
-        { "saved grace 32022680", { .open = 1, .reconnect_until = 32052680, .now = 32022680 }, 1, 0, 0 },
-        { "old probe time 32042683", { .open = 1, .reconnect_until = 32052680, .now = 32042683 }, 1, 0, 0 },
+        { "ready idle, foreign request 31915545", { .open = 1, .used_links = 1, .now = 31915545 }, 1, 1, 0 },
+        { "second foreign request 31962844", { .open = 1, .used_links = 1, .now = 31962844 }, 1, 1, 0 },
+        { "linked before yield expiry", { .open = 1, .used_links = 1, .now = 31945544, .yield_until = 31945545 }, 1, 1, 0 },
+        { "linked at yield expiry", { .open = 1, .used_links = 1, .now = 31945545, .yield_until = 31945545 }, 1, 1, 0 },
+        { "linked second expiry", { .open = 1, .used_links = 1, .now = 31992844, .yield_until = 31992844 }, 1, 1, 0 },
+        { "empty queued Pair before expiry", { .open = 1, .now = 31992843, .yield_until = 31992844 }, 1, 1, 0 },
+        { "empty at expiry, strict spacing", { .open = 1, .now = 31992844, .yield_until = 31992844 }, 1, 1, 0 },
+        { "empty after expiry", { .open = 1, .now = 31992845, .yield_until = 31992844 }, 1, 1, 0 },
+        { "third sync wait beyond 2000ms", { .open = 1, .reply_until = 31766553, .now = 31765554 }, 1, 1, 0 },
+        { "saved grace 32022680", { .open = 1, .reconnect_until = 32052680, .now = 32022680 }, 1, 1, 0 },
+        { "old probe time 32042683", { .open = 1, .reconnect_until = 32052680, .now = 32042683 }, 1, 1, 0 },
         { "closing 32052679 overrides flags", { .open = 1, .closing = 1, .used_links = 1, .own_until = 32052680, .reply_until = 32052680, .now = 32052679 }, 0, 0, 0 },
-        { "two pads share one ACL read", { .open = 1, .used_links = 2, .now = 31783299 }, 0, 1, 0 },
-        { "P256 or RSSI wait", { .open = 1, .reply_until = 31953970, .now = 31951970 }, 1, 0, 0 },
-        { "restoration", { .open = 1, .reply_until = 32023680, .now = 32022680 }, 1, 0, 0 },
+        { "two pads share one ACL read", { .open = 1, .used_links = 2, .now = 31783299 }, 1, 1, 0 },
+        { "P256 or RSSI wait", { .open = 1, .reply_until = 31953970, .now = 31951970 }, 1, 1, 0 },
+        { "restoration", { .open = 1, .reply_until = 32023680, .now = 32022680 }, 1, 1, 0 },
     };
     static const long probe_times[] = { 1321225, 1341260, 1361265, 1363268, 1365270 };
     unsigned i;
@@ -1070,7 +1144,7 @@ static void read_schedule_table(void)
         radio_reads_out out = radio_reads_decide((radio_reads_in){
             .open = 1, .used_links = 1, .now = probe_times[i] });
         printf("radio reads: Run2 probe time %ld\n", probe_times[i]);
-        CHECK(out.events == 0);
+        CHECK(out.events == 1);
         CHECK(out.acl == 1);
     }
 }
@@ -1122,6 +1196,8 @@ static void idle_read_cap(void)
 int main(void)
 {
     test_orphan_key_fragment();
+    continuous_and_diagnostics();
+    paused_link();
     test_fragment_discovery_echo();
     test_key_trace();
     fresh_key_retry();

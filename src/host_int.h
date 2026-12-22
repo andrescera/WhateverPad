@@ -302,6 +302,8 @@ struct host {
     link_t *dhkey_owner;            /* the link a DHKey is being made for */
 
     long pair_until;
+    int pause_requested;
+    long pause_started, pause_until;
     long purge_at;                  /* when stale links were last cleared */
     long yield_at;                  /* when events were last left to the system */
     enum { INQUIRY_IDLE, INQUIRY_PENDING, INQUIRY_ACTIVE, INQUIRY_BUSY } inquiring;
@@ -358,6 +360,7 @@ extern tune_t g_tune;
 const char *addr_str(const unsigned char *a);
 int  send_cmd(host_t *h, unsigned op, const void *p, int len);
 int  host_running(const host_t *h);
+void pause_transition(host_t *h, pause_action action, long now);
 int command_admitted(host_t *h, const link_t *setup, const link_t *page);
 int dialog_reply(const host_t *h, unsigned op, unsigned char *reply);
 typedef enum { DISPATCH_IDLE, DISPATCH_EVENT, DISPATCH_ACL } dispatch_kind;

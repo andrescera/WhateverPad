@@ -33,6 +33,7 @@ void vpad_poll(long now);
 int  vpad_live(int slot);
 
 void vpad_update(int slot, const pad_state *st);
+void vpad_neutral(int slot);
 
 /* Holds PS on the virtual pad for `ms` milliseconds (the menu's PS button).
  * 0 if the slot has no live virtual pad. */

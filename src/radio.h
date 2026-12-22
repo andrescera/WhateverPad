@@ -53,6 +53,7 @@ typedef struct {
     unsigned used_links;
     long now, yield_until;
     long own_until, reply_until, output_until, reconnect_until;
+    int paused;
 } radio_reads_in;
 
 typedef enum {
@@ -78,6 +79,9 @@ typedef struct {
 } radio_reads_out;
 
 radio_reads_out radio_reads_decide(radio_reads_in in);
+
+typedef enum { PAUSE_IDLE, PAUSE_BEGIN, PAUSE_WAIT, PAUSE_END } pause_action;
+pause_action radio_pause_decide(int requested, int connected, long started, long until, long now);
 
 typedef enum {
     RADIO_READ_NONE, RADIO_READ_START, RADIO_READ_STOP, RADIO_READ_WAIT

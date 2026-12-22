@@ -15,6 +15,14 @@ the start-up notification, on the web page, and in the binary
 - README en inglés y en español (`README.md` y `README.es.md`), cada uno con un enlace al otro.
 - Se eliminan la guía de trabajo con una IA y las README de los demás idiomas.
 
+## 0.9.11-beta (22 December 2026 / 22 diciembre 2026)
+
+- Keep one event read and one data read posted while Bluetooth is open. With a pad connected, **Pause for DualSense (60 s)** cancels both reads, silences Bluetooth commands and releases virtual buttons and sticks. The page counts down to automatic resumption. Stop remains available.
+- Rediscovery can restart pairing after a lost disconnect or a second call timeout. Logs show event types, status codes and device addresses without dumping pairing keys. Not tested on a console.
+
+- Se mantiene una lectura de eventos y otra de datos mientras el Bluetooth está abierto. Con un mando conectado, **Pausar para el DualSense (60 s)** cancela ambas lecturas, interrumpe los comandos Bluetooth y deja los botones y palancas virtuales en reposo. La página muestra la cuenta atrás hasta la reanudación automática. Se puede parar en cualquier momento.
+- Si se pierde el aviso de desconexión o la segunda llamada no recibe respuesta, al detectar de nuevo el mando se puede volver a emparejar. El registro muestra tipos de evento, códigos de estado y direcciones de dispositivos sin volcar las claves de emparejamiento. Sin probar en consola.
+
 ## 0.9.10-beta (18 December 2026 / 18 diciembre 2026)
 
 - When WhateverPad deliberately connects a second time during Xbox pairing, it keeps the key it just created instead of deleting it and pairing again.

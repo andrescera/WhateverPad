@@ -73,15 +73,17 @@ int radio_scan_needed(radio_scan_in in)
 radio_reads_out radio_reads_decide(radio_reads_in in)
 {
     radio_reads_out out = { 0 };
-    int needed;
-
-    if (!in.open || in.closing) return out;
-    needed = in.now < in.own_until || in.now < in.reply_until ||
-             in.now < in.output_until || in.now < in.reconnect_until;
-    out.events = needed ? RADIO_EVENT_READS : 0;
-    out.acl = in.used_links ? RADIO_ACL_READS : 0;
-    out.may_yield = !in.used_links && !needed && in.now > in.yield_until;
+    if (!in.open || in.closing || in.paused) return out;
+    out.events = RADIO_EVENT_READS;
+    out.acl = RADIO_ACL_READS;
     return out;
+}
+
+pause_action radio_pause_decide(int requested, int connected, long started, long until, long now)
+{
+    if (!requested) return PAUSE_IDLE;
+    if (!started) return connected ? PAUSE_BEGIN : PAUSE_IDLE;
+    return until && now >= until ? PAUSE_END : PAUSE_WAIT;
 }
 
 radio_read_action radio_read_next(int wanted, int busy, int cancelling)

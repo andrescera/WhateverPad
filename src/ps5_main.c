@@ -160,6 +160,10 @@ static void on_state(void *ud, int slot, const pad_state *st)
     uint32_t combo = 0;
 
     (void)ud;
+    if (host_pausing(g_host)) {
+        vpad_neutral(slot);
+        return;
+    }
     if (slot >= 0 && slot < HOST_MAX_PADS && now_ms() >= g_pad_id[slot].capture_until)
         combo = pscombo_get(g_pad_id[slot].vid, g_pad_id[slot].pid);
     if (combo && (st->buttons & combo) == combo) {
@@ -434,7 +438,12 @@ int main(void)
         now = now_ms();
         web_poll(g_web);
         if (!running(NULL)) break;
-        if (g_vpad_ok) vpad_poll(now);
+        if (g_vpad_ok) {
+            vpad_poll(now);
+            if (host_pausing(g_host))
+                for (int i = 0; i < HOST_MAX_PADS; i++)
+                    if (host_connected(g_host, i)) vpad_neutral(i);
+        }
 
         /* The page follows the network, as Payload Manager's does: every 5 s the
          * console's address is looked at and the page is served again if the
@@ -498,7 +507,7 @@ int main(void)
                           "WhateverPad PS5: Bluetooth released. Press Pair to reconnect a controller"));
             }
         }
-        if (g_pair_request && g_host) {
+        if (g_pair_request && g_host && !host_pausing(g_host)) {
             if (!running(NULL) || !host_pair(g_host, PAIR_SECONDS)) break;
             g_pair_request = 0;
             log_line("web: pairing started");

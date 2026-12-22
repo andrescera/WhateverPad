@@ -14,6 +14,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -334,6 +335,11 @@ static int op_set_reads(void *ctx, int events, int acl, long event_until, const 
     c->read_reason = reason;
     reap(c);                       /* nonblocking; never calls the host */
     ready = keep_reads_pending(c);
+    if (!events && !acl && ready) {
+        /* Do not replay a button held before cancellation after a minute. */
+        c->acl.count = 0;
+        evstream_init(&c->es);
+    }
     if (events && now_ms() >= event_until) ready = 0;
     return ready && !c->dead && !c->closing;
 }
@@ -768,7 +774,7 @@ int hci_usb_open(hci_t *out)
         op_close(c);
         return 0;
     }
-    if (!op_set_reads(c, 0, 0, 0, "allocated")) {
+    if (!op_set_reads(c, 1, 1, LONG_MAX, "continuous")) {
         op_close(c);
         return 0;
     }

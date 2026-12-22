@@ -342,7 +342,12 @@ static void handle(web_t *w, int fd, char *req)
         respond_text(fd, 403, "{\"error\":\"forbidden\"}");
         return;
     }
-    if (strcmp(method, "GET") == 0 && strncmp(path, "/api/live", 9) == 0) {
+    if (strcmp(method, "POST") == 0 && host_pausing(h) && strcmp(path, "/api/stop") != 0) {
+        respond_text(fd, 400, "{\"error\":\"pause in progress\"}");
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/pause") == 0) {
+        if (!host_request_pause(h)) respond_text(fd, 400, "{\"error\":\"no connected pad\"}");
+        else respond_text(fd, 200, "{\"ok\":true}");
+    } else if (strcmp(method, "GET") == 0 && strncmp(path, "/api/live", 9) == 0) {
         api_live(fd, path);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tune") == 0) {
         char out[256];
